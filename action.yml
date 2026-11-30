@@ -39,31 +39,40 @@ runs:
   steps:
     - name: Run agent-skills-doctor
       shell: bash
+      env:
+        INPUT_PROJECT: ${{ inputs.project }}
+        INPUT_NO_GLOBAL: ${{ inputs.no-global }}
+        INPUT_HARNESS: ${{ inputs.harness }}
+        INPUT_BUDGET: ${{ inputs.budget }}
+        INPUT_TOP: ${{ inputs.top }}
+        INPUT_BY: ${{ inputs.by }}
+        INPUT_IGNORE: ${{ inputs.ignore }}
+        INPUT_FIX: ${{ inputs.fix }}
       run: |
-        ARGS=(--project "${{ inputs.project }}")
-        if [ "${{ inputs.no-global }}" = "true" ]; then
+        ARGS=(--project "$INPUT_PROJECT")
+        if [ "$INPUT_NO_GLOBAL" = "true" ]; then
           ARGS+=(--no-global)
         fi
-        if [ -n "${{ inputs.harness }}" ]; then
-          ARGS+=(--harness "${{ inputs.harness }}")
+        if [ -n "$INPUT_HARNESS" ]; then
+          ARGS+=(--harness "$INPUT_HARNESS")
         fi
-        if [ -n "${{ inputs.budget }}" ]; then
-          ARGS+=(--budget "${{ inputs.budget }}")
+        if [ -n "$INPUT_BUDGET" ]; then
+          ARGS+=(--budget "$INPUT_BUDGET")
         fi
-        if [ -n "${{ inputs.top }}" ]; then
-          ARGS+=(--top "${{ inputs.top }}")
+        if [ -n "$INPUT_TOP" ]; then
+          ARGS+=(--top "$INPUT_TOP")
         fi
-        if [ -n "${{ inputs.by }}" ]; then
-          ARGS+=(--by "${{ inputs.by }}")
+        if [ -n "$INPUT_BY" ]; then
+          ARGS+=(--by "$INPUT_BY")
         fi
-        if [ -n "${{ inputs.ignore }}" ]; then
+        if [ -n "$INPUT_IGNORE" ]; then
           while IFS= read -r item; do
             item="${item#"${item%%[![:space:]]*}"}"
             item="${item%"${item##*[![:space:]]}"}"
             [ -n "$item" ] && ARGS+=(--ignore "$item")
-          done < <(printf '%s\n' "${{ inputs.ignore }}" | tr ',' '\n')
+          done < <(printf '%s\n' "$INPUT_IGNORE" | tr ',' '\n')
         fi
-        if [ "${{ inputs.fix }}" = "true" ]; then
+        if [ "$INPUT_FIX" = "true" ]; then
           ARGS+=(--fix)
         fi
         node "${{ github.action_path }}/cli.mjs" "${ARGS[@]}"

@@ -1,19 +1,22 @@
 #!/usr/bin/env node
-// skills-doctor: one read-only pass over every agent skills root on the machine.
+// skills-doctor: health check, linter, and token auditor for agent skills
+// across every harness root on the machine.
 //
-// It answers the question harness.mjs doctor does not: what is wrong with the
-// skills install. Four checks, each one a thing that otherwise fails silently:
+// Five checks, each one catching a failure mode that otherwise fails silently:
 //
 //   invalid    a skill the harness skips (bad name, name != directory, no
-//              description). Command Code loads none of these and says nothing.
+//              description).
 //   broken     a symlinked skill whose target is gone.
+//   missing    a referenced companion asset or script in SKILL.md that is not
+//              on disk.
 //   duplicate  the same skill in several roots. Reported as `linked` (one
 //              directory reached through a symlink, harmless), `identical`
 //              (redundant copies) or `drift` (copies that have diverged).
-//   catalog    the token cost of the skills Command Code actually loads every
-//              session, with shadowed duplicates named.
+//   catalog    the metadata and activation payload token cost of loaded skills,
+//              with shadowed duplicates named.
 //
-// Nothing is written. Exit 0 when clean, 1 when there is something to fix.
+// Strictly read-only by default; pass --fix or --sync to apply repairs.
+// Exit 0 when clean, 1 when problems are found, 2 on usage/config error.
 
 import { createHash } from 'node:crypto';
 import {
@@ -73,6 +76,8 @@ const PROJECT_ROOTS = [
   ['roo', '.roo/skills'],
   ['continue', '.continue/skills'],
   ['augment', '.augment/skills'],
+  ['gemini-cli', '.gemini/skills'],
+  ['qwen-code', '.qwen/skills'],
   ['repo', 'skills'],
 ];
 
@@ -249,8 +254,8 @@ export function findMissingReferences(text, dir) {
     }
   }
 
-  // 2. Scripts and explicit relative companion paths in backticks: `scripts/run.sh` or `./scripts/run.py`
-  const codeRegex = /`(?:\.\/)?((?:scripts|references|reference|templates|resources|assets)\/[a-zA-Z0-9_.-]+)(?:\s+[^`]*)?`/g;
+  // 2. Scripts and explicit relative companion paths in backticks: `scripts/run.sh` or `./scripts/sub/run.py`
+  const codeRegex = /`(?:\.\/)?((?:scripts|references|reference|templates|resources|assets)\/[a-zA-Z0-9_./-]+)(?:\s+[^`]*)?`/g;
   while ((m = codeRegex.exec(clean)) !== null) {
     const lineStart = clean.lastIndexOf('\n', m.index) + 1;
     const lineEnd = clean.indexOf('\n', m.index);
@@ -261,7 +266,7 @@ export function findMissingReferences(text, dir) {
     const rel = m[1].trim().replace(/[.,;:]+$/, '');
     if (!rel || isPlaceholder(rel)) continue;
     const isExplicitRel = fullMatch.startsWith('`./');
-    const isScript = /^scripts\/[a-zA-Z0-9_.-]+\.(?:sh|py|js|mjs|bash|ts)$/i.test(rel);
+    const isScript = /^scripts\/[a-zA-Z0-9_./-]+\.(?:sh|py|js|mjs|bash|ts)$/i.test(rel);
     if (isExplicitRel || isScript) {
       const target = resolve(dir, rel);
       if (!existsSync(target) && !seen.has(rel)) {
@@ -703,15 +708,26 @@ export function applySync(duplicates, { prefer, dryRun = false, project = proces
         syncs.push({ action: 'would_link', name: dup.name, from: copy.dir, to: source.real });
         continue;
       }
+      const backupDir = `${copy.dir}.sync-bak-${process.pid}-${Date.now()}`;
+      let renamed = false;
       try {
         if (!existsSync(source.real)) {
           syncs.push({ action: 'error', name: dup.name, from: copy.dir, to: source.real, error: 'source directory no longer exists' });
           continue;
         }
-        rmSync(copy.dir, { recursive: true, force: true });
-        symlinkSync(source.real, copy.dir, 'dir');
+        // Swap atomically via backup rename so a failed symlink does not delete the only copy.
+        renameSync(copy.dir, backupDir);
+        renamed = true;
+        const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+        symlinkSync(source.real, copy.dir, linkType);
+        rmSync(backupDir, { recursive: true, force: true });
         syncs.push({ action: 'linked', name: dup.name, from: copy.dir, to: source.real });
       } catch (err) {
+        if (renamed && !existsSync(copy.dir) && existsSync(backupDir)) {
+          try {
+            renameSync(backupDir, copy.dir);
+          } catch {}
+        }
         syncs.push({ action: 'error', name: dup.name, from: copy.dir, to: source.real, error: err.message });
       }
     }

@@ -63,7 +63,8 @@ skills-doctor
 | **Cursor** | `~/.cursor/skills` | `.cursor/skills` |
 | **Windsurf** | `~/.codeium/windsurf/skills` | `.windsurf/skills` |
 | **Cline** | `~/.cline/skills` | `.cline/skills` |
-| **Antigravity / Gemini CLI** | `~/.gemini/config/skills` | `.gemini/skills` |
+| **Antigravity** | `~/.gemini/config/skills` | - |
+| **Gemini CLI** | `~/.gemini/skills` | `.gemini/skills` |
 | **Codex** | `~/.codex/skills` | `.codex/skills` |
 | **GitHub Copilot** | `~/.copilot/skills` | `.github/skills` |
 | **Roo Code** | `~/.roo/skills` | `.roo/skills` |

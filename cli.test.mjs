@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -348,6 +348,7 @@ test('sync replaces duplicate copies with symlinks and supports dry-run', () => 
     assert.equal(applied.syncs.length, 1);
     assert.equal(applied.syncs[0].action, 'linked');
     assert.equal(lstatSync(dirA).isSymbolicLink(), true);
+    assert.deepEqual(readdirSync(join(root, '.commandcode/skills')), ['syncme']);
     assert.equal(applied.duplicates[0].status, 'linked');
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -479,6 +480,49 @@ test('CLI subprocess handles exit codes, --json, diff, config file, and validati
     assert.ok(loadConfig(root).error);
     const badCfg = spawnSync(process.execPath, [CLI_PATH, '--project', root], { encoding: 'utf8' });
     assert.equal(badCfg.status, 2);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('findMissingReferences detects nested subdirectory scripts and relative references', () => {
+  const root = mkdtempSync(join(tmpdir(), 'skills-doctor-nested-ref-'));
+  try {
+    const skillDir = join(root, 'nested-skill');
+    mkdirSync(join(skillDir, 'scripts/db'), { recursive: true });
+    writeFileSync(join(skillDir, 'scripts/db/ok.sh'), '#!/bin/sh\n');
+
+    const markdown = [
+      'Existing nested script: `scripts/db/ok.sh`',
+      'Missing nested script: `scripts/db/migrate.sh`',
+      'Missing nested reference: `./references/api/v2.md`',
+    ].join('\n');
+
+    const missing = findMissingReferences(markdown, skillDir);
+    assert.deepEqual(
+      missing.map((m) => m.ref),
+      ['scripts/db/migrate.sh', 'references/api/v2.md'],
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('audit scans project-level .gemini/skills and .qwen/skills roots', () => {
+  const root = mkdtempSync(join(tmpdir(), 'skills-doctor-project-roots-'));
+  try {
+    skill(join(root, '.gemini/skills/gem-skill'), 'gem-skill', 'gemini project skill');
+    skill(join(root, '.qwen/skills/qwen-skill'), 'qwen-skill', 'qwen project skill');
+
+    const gem = audit({ project: root, includeGlobal: false, harness: 'gemini-cli' });
+    assert.equal(gem.catalog.harness, 'gemini-cli');
+    assert.equal(gem.catalog.count, 1);
+    assert.equal(gem.catalog.skills[0].name, 'gem-skill');
+
+    const qwen = audit({ project: root, includeGlobal: false, harness: 'qwen-code' });
+    assert.equal(qwen.catalog.harness, 'qwen-code');
+    assert.equal(qwen.catalog.count, 1);
+    assert.equal(qwen.catalog.skills[0].name, 'qwen-skill');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
