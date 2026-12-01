@@ -558,10 +558,11 @@ function selectCatalog(harness, scanned, cmd) {
     );
   }
 
-  // Default: Command Code when present; otherwise auto-detect active harness(es)
-  // so --budget and --top work out of the box for Claude Code, Cursor, etc.
-  if (cmd.count > 0) return cmd;
+  // Default: Command Code only when its own roots have skills; otherwise
+  // auto-detect active harness(es) so .agents/skills users with Claude Code,
+  // Cursor, etc. do not get labeled as Command Code.
   const activeLabels = [...new Set(projectFirst.filter((r) => r.skills.length > 0).map((r) => r.label))];
+  if (activeLabels.includes('command-code')) return cmd;
   if (activeLabels.length === 1) {
     const label = activeLabels[0];
     return buildCatalog(
@@ -569,8 +570,7 @@ function selectCatalog(harness, scanned, cmd) {
       label,
     );
   }
-  if (activeLabels.length > 1) return buildCatalog(projectFirst, 'all');
-  return cmd;
+  return buildCatalog(projectFirst, 'all');
 }
 
 export function applyFixes({ invalid = [], broken = [] } = {}) {

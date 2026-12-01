@@ -1,11 +1,46 @@
 # agent-skills-doctor
 
+[![npm version](https://img.shields.io/npm/v/agent-skills-doctor.svg)](https://www.npmjs.com/package/agent-skills-doctor)
+[![license](https://img.shields.io/npm/l/agent-skills-doctor.svg)](LICENSE)
+![zero dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)
+![node >=20](https://img.shields.io/badge/node-%3E%3D20-blue.svg)
+
 Zero-dependency health check, linter, and token auditor for AI coding agent skills.
 
-Works across **Claude Code**, **Command Code**, **OpenCode**, **Cursor**, **Windsurf**, **Cline**, **Antigravity**, **Codex**, and 8 other agent harnesses.
+Works across **Claude Code**, **Cursor**, **Codex**, **OpenCode**, **Windsurf**, **Gemini CLI**, **Antigravity**, **Cline**, **Command Code**, and 7 other agent harnesses.
 
 ```bash
 npx agent-skills-doctor
+```
+
+Example output:
+
+```text
+skills-doctor
+
+roots: 4 present, 26 absent
+  ~/.claude/skills    42 skills  (38 dirs + 4 symlinks)
+  ~/.cursor/skills    18 skills  (14 dirs + 4 symlinks)
+  ~/.agents/skills    12 skills  (all dirs)
+  ~/.codex/skills      8 skills  (4 dirs + 4 symlinks)
+
+Skills catalog (claude-code)
+  absent  .claude/skills
+  42 skills  ~/.claude/skills
+  loads 42 skills: ~3840 tokens metadata (1.9% of a 200k window) | ~91200 tokens full payload (~2171 avg/skill)
+
+top 3 skills by catalog metadata token cost:
+   1. architecture-review  ~ 245 metadata  |  ~ 3180 payload tokens (12720 chars)
+   2. frontend-audit       ~ 198 metadata  |  ~ 2840 payload tokens (11360 chars)
+   3. db-migrations        ~ 164 metadata  |  ~ 2110 payload tokens (8440 chars)
+
+skills-doctor: 2 problem(s)
+  missing: 1 referenced companion asset(s) not found on disk
+      ~/.claude/skills/db-migrations: references "scripts/migrate.sh" (missing script or companion file)
+  drift: 1 skill(s) have copies with different content
+      frontend-audit (2 copies)
+        [1] ~/.claude/skills (0fb2855c, 2026-11-29, newest)
+        [1] ~/.cursor/skills (7ae2ce6d, 2026-10-01)
 ```
 
 ---
@@ -31,11 +66,42 @@ Run directly without installing:
 npx agent-skills-doctor
 ```
 
-Or install globally:
+Or install globally (exposes both `skills-doctor` and `agent-skills-doctor`):
 
 ```bash
 npm install -g agent-skills-doctor
 skills-doctor
+```
+
+---
+
+## Common Workflows
+
+**1. Audit token bloat in Claude Code or Cursor (with a CI budget cap)**
+
+```bash
+npx agent-skills-doctor --harness claude-code --top 10 --budget 4000
+```
+
+**2. Deduplicate and sync skills across harnesses via symlinks**
+
+Preview changes safely first, then apply atomic symlink swaps pointing to your canonical folder:
+
+```bash
+npx agent-skills-doctor --sync --prefer ~/.agents/skills --dry-run
+npx agent-skills-doctor --sync --prefer ~/.agents/skills
+```
+
+**3. Inspect file-level differences for a drifted skill**
+
+```bash
+npx agent-skills-doctor diff frontend-audit
+```
+
+**4. Auto-repair mismatched folder names and broken symlinks**
+
+```bash
+npx agent-skills-doctor --fix
 ```
 
 ---

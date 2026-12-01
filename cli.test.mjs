@@ -528,3 +528,27 @@ test('audit scans project-level .gemini/skills and .qwen/skills roots', () => {
   }
 });
 
+test('auto-detection does not label .agents/skills + Claude Code as command-code when .commandcode is absent', () => {
+  const root = mkdtempSync(join(tmpdir(), 'skills-doctor-agents-claude-'));
+  try {
+    skill(join(root, '.agents/skills/shared-skill'), 'shared-skill', 'shared across agents');
+    skill(join(root, '.claude/skills/claude-skill'), 'claude-skill', 'claude specific skill');
+
+    const result = audit({ project: root, includeGlobal: false });
+    assert.equal(result.catalog.harness, 'all');
+    assert.equal(result.catalog.count, 2);
+
+    const onlyAgentsRoot = mkdtempSync(join(tmpdir(), 'skills-doctor-agents-only-'));
+    try {
+      skill(join(onlyAgentsRoot, '.agents/skills/shared-skill'), 'shared-skill', 'shared across agents');
+      const agentsOnly = audit({ project: onlyAgentsRoot, includeGlobal: false });
+      assert.equal(agentsOnly.catalog.harness, 'agents');
+      assert.equal(agentsOnly.catalog.count, 1);
+    } finally {
+      rmSync(onlyAgentsRoot, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
