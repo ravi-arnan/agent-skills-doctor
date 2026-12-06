@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { audit, diffSkill, findMissingReferences, loadConfig, parseFrontmatter, validate } from './cli.mjs';
+import { audit, diffSkill, findMissingReferences, inspectSkill, loadConfig, parseFrontmatter, validate } from './cli.mjs';
 
 const CLI_PATH = join(dirname(fileURLToPath(import.meta.url)), 'cli.mjs');
 
@@ -480,6 +480,84 @@ test('CLI subprocess handles exit codes, --json, diff, config file, and validati
     assert.ok(loadConfig(root).error);
     const badCfg = spawnSync(process.execPath, [CLI_PATH, '--project', root], { encoding: 'utf8' });
     assert.equal(badCfg.status, 2);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('handles UTF-8 BOM and flags unclosed frontmatter blocks clearly', () => {
+  const bomText = '\uFEFF---\nname: bom-skill\ndescription: works with BOM\n---\n\nBody.\n';
+  assert.deepEqual(parseFrontmatter(bomText), { name: 'bom-skill', description: 'works with BOM' });
+
+  const root = mkdtempSync(join(tmpdir(), 'skills-doctor-bom-'));
+  try {
+    const goodDir = join(root, '.claude/skills/bom-skill');
+    mkdirSync(goodDir, { recursive: true });
+    writeFileSync(join(goodDir, 'SKILL.md'), bomText);
+
+    const unclosedDir = join(root, '.claude/skills/broken-fm');
+    mkdirSync(unclosedDir, { recursive: true });
+    writeFileSync(join(unclosedDir, 'SKILL.md'), '---\nname: broken-fm\ndescription: forgot closing fence\n');
+
+    const result = audit({ project: root, includeGlobal: false });
+    assert.equal(result.invalid.length, 1);
+    assert.equal(result.invalid[0].name, 'broken-fm');
+    assert.deepEqual(result.invalid[0].problems, ['unclosed frontmatter block (missing closing ---)']);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('per-harness footprint, --window, and inspect subcommand work end-to-end', () => {
+  const root = mkdtempSync(join(tmpdir(), 'skills-doctor-inspect-'));
+  try {
+    const claudeDir = join(root, '.claude/skills/demo');
+    skill(claudeDir, 'demo', 'demo skill for inspection');
+    mkdirSync(join(claudeDir, 'references'), { recursive: true });
+    writeFileSync(join(claudeDir, 'references/notes.md'), 'hello');
+    skill(join(root, '.hermes/skills/cat/hermes-only'), 'hermes-only', 'hermes skill');
+    skill(join(root, '.openclaw/skills/claw-only'), 'claw-only', 'openclaw skill');
+
+    const result = audit({ project: root, includeGlobal: false, window: 1000000 });
+    assert.equal(result.window, 1000000);
+    assert.equal(result.harnesses.length, 3);
+    assert.deepEqual(
+      result.harnesses.map((h) => h.harness).sort(),
+      ['claude-code', 'hermes', 'openclaw'],
+    );
+
+    const inspected = inspectSkill(result, 'demo');
+    assert.equal(inspected.found, true);
+    assert.equal(inspected.status, 'single');
+    assert.equal(inspected.copies[0].harness, 'claude-code');
+    assert.equal(inspected.copies[0].files.length, 2);
+
+    const cliOut = execFileSync(
+      process.execPath,
+      [CLI_PATH, '--project', root, '--no-global', '--window', '1000000'],
+      { encoding: 'utf8' },
+    );
+    assert.match(cliOut, /of a 1M window/);
+    assert.match(cliOut, /per-harness footprint \(1M window\):/);
+
+    const inspectJson = execFileSync(
+      process.execPath,
+      [CLI_PATH, 'inspect', 'demo', '--project', root, '--no-global', '--json'],
+      { encoding: 'utf8' },
+    );
+    const parsed = JSON.parse(inspectJson);
+    assert.equal(parsed.found, true);
+    assert.equal(parsed.copies[0].files.some((f) => f.path === 'references/notes.md'), true);
+
+    const inspectMiss = spawnSync(
+      process.execPath,
+      [CLI_PATH, 'inspect', 'nope', '--project', root, '--no-global'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(inspectMiss.status, 1);
+
+    const badWindow = spawnSync(process.execPath, [CLI_PATH, '--window', '0'], { encoding: 'utf8' });
+    assert.equal(badWindow.status, 2);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

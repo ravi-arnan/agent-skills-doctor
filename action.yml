@@ -16,6 +16,9 @@ inputs:
   budget:
     description: 'Maximum token limit for metadata catalog. Fails with exit code 1 if exceeded'
     required: false
+  window:
+    description: 'Context window size for percentage display (default: 200000)'
+    required: false
   top:
     description: 'Display top N skills by token cost'
     required: false
@@ -29,6 +32,10 @@ inputs:
     description: 'Skip scanning user-level global roots (ideal for CI repos)'
     required: false
     default: 'true'
+  no-project:
+    description: 'Skip scanning project-level roots'
+    required: false
+    default: 'false'
   fix:
     description: 'Automatically fix safe issues like directory name mismatches and dangling symlinks'
     required: false
@@ -42,8 +49,10 @@ runs:
       env:
         INPUT_PROJECT: ${{ inputs.project }}
         INPUT_NO_GLOBAL: ${{ inputs.no-global }}
+        INPUT_NO_PROJECT: ${{ inputs.no-project }}
         INPUT_HARNESS: ${{ inputs.harness }}
         INPUT_BUDGET: ${{ inputs.budget }}
+        INPUT_WINDOW: ${{ inputs.window }}
         INPUT_TOP: ${{ inputs.top }}
         INPUT_BY: ${{ inputs.by }}
         INPUT_IGNORE: ${{ inputs.ignore }}
@@ -53,11 +62,17 @@ runs:
         if [ "$INPUT_NO_GLOBAL" = "true" ]; then
           ARGS+=(--no-global)
         fi
+        if [ "$INPUT_NO_PROJECT" = "true" ]; then
+          ARGS+=(--no-project)
+        fi
         if [ -n "$INPUT_HARNESS" ]; then
           ARGS+=(--harness "$INPUT_HARNESS")
         fi
         if [ -n "$INPUT_BUDGET" ]; then
           ARGS+=(--budget "$INPUT_BUDGET")
+        fi
+        if [ -n "$INPUT_WINDOW" ]; then
+          ARGS+=(--window "$INPUT_WINDOW")
         fi
         if [ -n "$INPUT_TOP" ]; then
           ARGS+=(--top "$INPUT_TOP")

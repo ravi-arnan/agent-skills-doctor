@@ -53,12 +53,15 @@ const GLOBAL_ROOTS = [
   ['kiro', '~/.kiro/skills'],
   ['copilot', '~/.copilot/skills'],
   ['windsurf', '~/.codeium/windsurf/skills'],
+  ['windsurf', '~/.windsurf/skills'],
   ['roo', '~/.roo/skills'],
   ['continue', '~/.continue/skills'],
   ['augment', '~/.augment/skills'],
   ['gemini-cli', '~/.gemini/skills'],
   ['antigravity', '~/.gemini/config/skills'],
   ['qwen-code', '~/.qwen/skills'],
+  ['hermes', '~/.hermes/skills'],
+  ['openclaw', '~/.openclaw/skills'],
 ];
 
 // Project roots, resolved against the project directory.
@@ -78,6 +81,8 @@ const PROJECT_ROOTS = [
   ['augment', '.augment/skills'],
   ['gemini-cli', '.gemini/skills'],
   ['qwen-code', '.qwen/skills'],
+  ['hermes', '.hermes/skills'],
+  ['openclaw', '.openclaw/skills'],
   ['repo', 'skills'],
 ];
 
@@ -158,12 +163,20 @@ function hashSkillDir(rootDir) {
   return { hash: hasher.digest('hex'), mtimeMs };
 }
 
+const DEFAULT_WINDOW = 200000;
+const FRONTMATTER_START_RE = /^---\s*\n/;
+const FRONTMATTER_BLOCK_RE = /^---\s*\n([\s\S]*?)(?:\n)?---(?:\s*$|\s*\n)/;
+
+function normalizeMarkdown(text) {
+  return text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+}
+
 // Only `name` and `description` are read; a full YAML parser is not worth it
 // here. Supports single-line quoted/unquoted values as well as multi-line
 // block scalars (`|`, `>`, `|-`, `>-`) and indented continuations.
 export function parseFrontmatter(text) {
-  const normalized = text.replace(/\r\n/g, '\n');
-  const block = /^---\s*\n([\s\S]*?)(?:\n)?---(?:\s*$|\s*\n)/.exec(normalized);
+  const normalized = normalizeMarkdown(text);
+  const block = FRONTMATTER_BLOCK_RE.exec(normalized);
   if (!block) return {};
   const lines = block[1].split('\n');
   const fields = {};
@@ -227,7 +240,7 @@ export function parseFrontmatter(text) {
 
 // Scans SKILL.md body for relative links or companion script paths that do not exist on disk.
 export function findMissingReferences(text, dir) {
-  const clean = text
+  const clean = normalizeMarkdown(text)
     .replace(/```[\s\S]*?```/g, '')
     .replace(/~~~[\s\S]*?~~~/g, '')
     .replace(/<!--[\s\S]*?-->/g, '');
@@ -280,7 +293,8 @@ export function findMissingReferences(text, dir) {
 }
 
 // The rules Command Code enforces before a skill is allowed to load.
-export function validate(name, dirName, description) {
+export function validate(name, dirName, description, { unclosed = false } = {}) {
+  if (unclosed) return ['unclosed frontmatter block (missing closing ---)'];
   const problems = [];
   if (!name) {
     problems.push('no name in frontmatter');
@@ -315,10 +329,11 @@ function findSkillFile(dir) {
 function loadSkill(dir, file) {
   let text = '';
   try {
-    text = readFileSync(join(dir, file), 'utf8').replace(/\r\n/g, '\n');
+    text = normalizeMarkdown(readFileSync(join(dir, file), 'utf8'));
   } catch {
     text = '';
   }
+  const unclosed = FRONTMATTER_START_RE.test(text) && !FRONTMATTER_BLOCK_RE.test(text);
   const { name = '', description = '' } = parseFrontmatter(text);
   const dirName = basename(dir);
   let linked = false;
@@ -344,7 +359,7 @@ function loadSkill(dir, file) {
     payloadTokens: Math.ceil(payloadChars / 4),
     missing: findMissingReferences(text, dir),
     linked,
-    problems: validate(name.trim(), dirName, description.trim()),
+    problems: validate(name.trim(), dirName, description.trim(), { unclosed }),
   };
 }
 
@@ -543,12 +558,37 @@ export function cmdCatalog(project, { includeUser = true, includeProject = true 
   return buildCatalog(roots, 'command-code');
 }
 
-function selectCatalog(harness, scanned, cmd) {
-  const projectFirst = [...scanned].sort((a, b) => {
-    const rank = (s) => (s === 'project' ? 0 : s === 'custom' ? 1 : 2);
-    return rank(a.scope) - rank(b.scope);
-  });
+function sortProjectFirst(scanned) {
+  const rank = (s) => (s === 'project' ? 0 : s === 'custom' ? 1 : 2);
+  return [...scanned].sort((a, b) => rank(a.scope) - rank(b.scope));
+}
 
+function buildHarnessSummaries(projectFirst, cmd) {
+  const activeLabels = [
+    ...new Set(projectFirst.filter((r) => r.skills.length > 0 && r.label !== 'custom').map((r) => r.label)),
+  ];
+  return activeLabels
+    .map((label) => {
+      const cat =
+        label === 'command-code'
+          ? cmd
+          : buildCatalog(
+              projectFirst.filter((r) => r.label === label),
+              label,
+            );
+      return {
+        harness: label,
+        count: cat.count,
+        tokens: cat.tokens,
+        payloadTokens: cat.payloadTokens,
+        payloadChars: cat.payloadChars,
+        shadowed: cat.shadowed.length,
+      };
+    })
+    .sort((a, b) => b.tokens - a.tokens || b.count - a.count || a.harness.localeCompare(b.harness));
+}
+
+function selectCatalog(harness, projectFirst, cmd) {
   if (harness === 'command-code') return cmd;
   if (harness === 'all') return buildCatalog(projectFirst, 'all');
   if (harness) {
@@ -624,7 +664,10 @@ export function audit(options = {}) {
     includeUser: options.includeGlobal !== false,
     includeProject: options.includeProject !== false,
   });
-  const catalog = selectCatalog(options.harness, scanned, cmd);
+  const projectFirst = sortProjectFirst(scanned);
+  const catalog = selectCatalog(options.harness, projectFirst, cmd);
+  const harnesses = buildHarnessSummaries(projectFirst, cmd);
+  const window = options.window || DEFAULT_WINDOW;
   const invalid = present.flatMap((root) =>
     root.skills
       .filter((s) => s.problems.length)
@@ -671,7 +714,7 @@ export function audit(options = {}) {
     };
   }
 
-  return { project, scanned, duplicates, cmd, catalog, invalid, broken, missing, budget, fixes, syncs, options };
+  return { project, scanned, duplicates, cmd, catalog, harnesses, window, invalid, broken, missing, budget, fixes, syncs, options };
 }
 
 export function applySync(duplicates, { prefer, dryRun = false, project = process.cwd() } = {}) {
@@ -814,10 +857,86 @@ export function diffSkill(result, skillName) {
   return { found: true, drifted: true, lines };
 }
 
+export function inspectSkill(result, skillName) {
+  const copies = [];
+  for (const root of result.scanned) {
+    if (!root.exists) continue;
+    for (const s of root.skills) {
+      if (s.name === skillName || s.declaredName === skillName || basename(s.dir) === skillName) {
+        const files = [...walkSkillFiles(s.dir).files.entries()].map(([path, buf]) => ({
+          path,
+          bytes: buf.length,
+        }));
+        copies.push({
+          root: root.rel,
+          harness: root.label,
+          dir: s.dir,
+          realDir: safeRealpath(s.dir),
+          linked: s.linked,
+          hash: s.hash,
+          mtimeMs: s.mtimeMs || 0,
+          date: formatDate(s.mtimeMs),
+          declaredName: s.declaredName,
+          description: s.description,
+          chars: s.chars,
+          tokens: s.tokens,
+          payloadChars: s.payloadChars,
+          payloadTokens: s.payloadTokens,
+          problems: s.problems,
+          missing: s.missing,
+          files,
+        });
+      }
+    }
+  }
+  if (!copies.length) return { found: false, name: skillName, lines: [`skill "${skillName}" not found`] };
+
+  const status =
+    copies.length === 1
+      ? 'single'
+      : new Set(copies.map((c) => c.realDir)).size === 1
+        ? 'linked'
+        : new Set(copies.map((c) => c.hash)).size === 1
+          ? 'identical'
+          : 'drift';
+
+  const noun = copies.length === 1 ? 'copy' : 'copies';
+  const lines = [`${skillName} (${copies.length} ${noun}, ${status})`];
+  const primaryDesc = copies.find((c) => c.description)?.description;
+  if (primaryDesc) {
+    const oneLine = primaryDesc.replace(/\s+/g, ' ');
+    lines.push(`  description: ${oneLine.length > 120 ? `${oneLine.slice(0, 117)}...` : oneLine}`);
+  }
+
+  for (let i = 0; i < copies.length; i++) {
+    const c = copies[i];
+    lines.push(`  [${i + 1}] ${c.dir}${c.linked ? ` -> ${c.realDir} (symlink)` : ''}`);
+    lines.push(`      harness: ${c.harness} | hash: ${c.hash.slice(0, 8)}${c.date ? ` (${c.date})` : ''}`);
+    lines.push(
+      `      tokens: ~${c.tokens} meta (${c.chars} chars) | ~${c.payloadTokens} payload (${c.payloadChars} chars)`,
+    );
+    const previewFiles = c.files.slice(0, 8).map((f) => `${f.path} (${f.bytes} B)`);
+    const extraCount = c.files.length - previewFiles.length;
+    lines.push(
+      `      files (${c.files.length}): ${previewFiles.join(', ')}${extraCount > 0 ? `, ... (+${extraCount} more)` : ''}`,
+    );
+    if (c.problems.length) lines.push(`      problems: ${c.problems.join('; ')}`);
+    if (c.missing.length) lines.push(`      missing: ${c.missing.map((m) => m.ref).join(', ')}`);
+  }
+
+  return { found: true, name: skillName, status, copies, lines };
+}
+
 // ------------------------------------------------------------------- report
 
 function pct(tokens, window) {
   return `${((tokens / window) * 100).toFixed(1)}%`;
+}
+
+function formatWindow(window) {
+  if (window % 1000000 === 0) return `${window / 1000000}M`;
+  if (window % 1000 === 0) return `${window / 1000}k`;
+  return String(window);
 }
 
 function formatDate(ms) {
@@ -871,9 +990,11 @@ function report(result) {
   for (const root of visibleRoots) {
     lines.push(`  ${root.exists ? `${root.skills.length} skills` : 'absent'}  ${root.rel}`);
   }
+  const window = result.window || DEFAULT_WINDOW;
+  const windowLabel = formatWindow(window);
   const avgPayload = catalog.count ? Math.round(catalog.payloadTokens / catalog.count) : 0;
   lines.push(
-    `  loads ${catalog.count} skills: ~${catalog.tokens} tokens metadata (${pct(catalog.tokens, 200000)} of a 200k window) | ~${catalog.payloadTokens} tokens full payload (~${avgPayload} avg/skill)`,
+    `  loads ${catalog.count} skills: ~${catalog.tokens} tokens metadata (${pct(catalog.tokens, window)} of a ${windowLabel} window) | ~${catalog.payloadTokens} tokens full payload (~${avgPayload} avg/skill)`,
   );
   if (result.budget) {
     if (result.budget.exceeded) {
@@ -886,6 +1007,17 @@ function report(result) {
   if (catalog.shadowed.length) {
     lines.push(`  shadowed: ${catalog.shadowed.length}`);
     for (const s of catalog.shadowed) lines.push(`    ${s.name}: keeps ${s.kept}, drops ${s.dropped}`);
+  }
+
+  if (!result.options?.harness && result.harnesses?.length > 1) {
+    lines.push('');
+    lines.push(`per-harness footprint (${windowLabel} window):`);
+    const hPad = Math.max(...result.harnesses.map((h) => h.harness.length), 10);
+    for (const h of result.harnesses) {
+      lines.push(
+        `  ${h.harness.padEnd(hPad)}  ${String(h.count).padStart(3)} skills  ~${String(h.tokens).padStart(5)} meta (${pct(h.tokens, window).padStart(5)})  |  ~${String(h.payloadTokens).padStart(6)} payload`,
+      );
+    }
   }
 
   if (result.options?.top && catalog.topSkills?.length) {
@@ -991,6 +1123,7 @@ function help() {
   return [
     'usage: skills-doctor [options]',
     '       skills-doctor diff <skill> [options]',
+    '       skills-doctor inspect <skill> [options]',
     '',
     'Health check, linter, and token auditor for agent skills across every harness root.',
     '',
@@ -1001,6 +1134,7 @@ function help() {
     '  --dry-run         preview --sync changes without modifying files',
     '  --harness <name>  audit catalog/budget for a specific harness (e.g. claude-code, cursor, all)',
     '  --budget <n>      fail with exit code 1 if metadata exceeds token limit',
+    '  --window <n>      context window size for percentage display (default: 200000)',
     '  --top <n>         display top N skills by token cost',
     '  --by <metric>     metric to sort top skills by: catalog (default) or payload',
     '  --json            machine-readable output',
@@ -1048,6 +1182,12 @@ export function loadConfig(project) {
       return { error: 'invalid .skills-doctor.json: "budget" must be a non-negative integer' };
     }
     cfg.budget = raw.budget;
+  }
+  if (raw.window !== undefined) {
+    if (!Number.isInteger(raw.window) || raw.window < 1) {
+      return { error: 'invalid .skills-doctor.json: "window" must be a positive integer' };
+    }
+    cfg.window = raw.window;
   }
   if (raw.top !== undefined) {
     if (!Number.isInteger(raw.top) || raw.top < 1) {
@@ -1103,10 +1243,10 @@ function parseArgs(argv) {
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === 'diff' && !options.command) {
+    if ((arg === 'diff' || arg === 'inspect') && !options.command) {
       const target = argv[++i];
-      if (!target || target.startsWith('-')) return { error: 'missing skill name for diff' };
-      options.command = 'diff';
+      if (!target || target.startsWith('-')) return { error: `missing skill name for ${arg}` };
+      options.command = arg;
       options.targetSkill = target;
     }
     else if (arg === '--json') options.json = true;
@@ -1140,6 +1280,12 @@ function parseArgs(argv) {
       const res = nextInt(i, '--budget', 0);
       if (res.error) return res;
       options.budget = res.val;
+      i++;
+    }
+    else if (arg === '--window') {
+      const res = nextInt(i, '--window', 1);
+      if (res.error) return res;
+      options.window = res.val;
       i++;
     }
     else if (arg === '--top') {
@@ -1181,6 +1327,7 @@ function mergeOptions(config, cli) {
     ignore: [...new Set([...(config.ignore || []), ...cli.ignore])],
     extraRoots: [...new Set([...(config.roots || []), ...cli.extraRoots])],
     budget: cli.budget ?? config.budget,
+    window: cli.window ?? config.window,
     top: cli.top ?? config.top,
     by: cli.by ?? config.by,
     harness: cli.harness ?? config.harness,
@@ -1209,11 +1356,14 @@ function main(argv) {
   const options = mergeOptions(config, cliOptions);
 
   const result = audit(options);
-  if (options.command === 'diff') {
-    const d = diffSkill(result, options.targetSkill);
-    if (options.json) console.log(JSON.stringify(d, null, 2));
-    else console.log(d.lines.join('\n'));
-    return d.found ? 0 : 1;
+  if (options.command === 'diff' || options.command === 'inspect') {
+    const out =
+      options.command === 'diff'
+        ? diffSkill(result, options.targetSkill)
+        : inspectSkill(result, options.targetSkill);
+    if (options.json) console.log(JSON.stringify(out, null, 2));
+    else console.log(out.lines.join('\n'));
+    return out.found ? 0 : 1;
   }
 
   let count =

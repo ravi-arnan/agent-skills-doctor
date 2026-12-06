@@ -7,7 +7,7 @@
 
 Zero-dependency health check, linter, and token auditor for AI coding agent skills.
 
-Works across **Claude Code**, **Cursor**, **Codex**, **OpenCode**, **Windsurf**, **Gemini CLI**, **Antigravity**, **Cline**, **Command Code**, and 7 other agent harnesses.
+Works across **Claude Code**, **Cursor**, **Codex**, **OpenCode**, **Windsurf**, **Gemini CLI**, **Antigravity**, **Hermes**, **OpenClaw**, **Cline**, **Command Code**, and 7 other agent harnesses.
 
 ```bash
 npx agent-skills-doctor
@@ -92,9 +92,10 @@ npx agent-skills-doctor --sync --prefer ~/.agents/skills --dry-run
 npx agent-skills-doctor --sync --prefer ~/.agents/skills
 ```
 
-**3. Inspect file-level differences for a drifted skill**
+**3. Inspect a skill or diff drifted copies across roots**
 
 ```bash
+npx agent-skills-doctor inspect frontend-audit
 npx agent-skills-doctor diff frontend-audit
 ```
 
@@ -113,13 +114,13 @@ npx agent-skills-doctor --fix
 - **Dangling Symlinks**: Finds symlinks pointing to non-existent targets.
 - **Skill Drift**: Detects skills with identical names but different content (SHA-256 hash comparison across agent directories).
 - **Shadowed Skills**: Identifies duplicate skills across project and global roots where higher-precedence roots override lower-precedence ones.
-- **Token Footprint & Payload**: Measures both the catalog metadata token cost (injected every turn) and the full activation payload cost when skills are invoked.
+- **Token Footprint & Payload**: Measures both the catalog metadata token cost (injected every turn) and the full activation payload cost when skills are invoked, with per-harness breakdown and configurable `--window` sizes.
 
 ---
 
 ## Supported Harnesses
 
-`agent-skills-doctor` automatically discovers skills across 16 agent harnesses:
+`agent-skills-doctor` automatically discovers skills across 18 agent harnesses:
 
 | Harness | Global Path | Project Path |
 |---|---|---|
@@ -127,7 +128,7 @@ npx agent-skills-doctor --fix
 | **Command Code** | `~/.commandcode/skills` | `.commandcode/skills` |
 | **OpenCode** | `~/.config/opencode/skills` | `.config/opencode/skills` |
 | **Cursor** | `~/.cursor/skills` | `.cursor/skills` |
-| **Windsurf** | `~/.codeium/windsurf/skills` | `.windsurf/skills` |
+| **Windsurf** | `~/.codeium/windsurf/skills`, `~/.windsurf/skills` | `.windsurf/skills` |
 | **Cline** | `~/.cline/skills` | `.cline/skills` |
 | **Antigravity** | `~/.gemini/config/skills` | - |
 | **Gemini CLI** | `~/.gemini/skills` | `.gemini/skills` |
@@ -138,6 +139,8 @@ npx agent-skills-doctor --fix
 | **Augment** | `~/.augment/skills` | `.augment/skills` |
 | **Kiro** | `~/.kiro/skills` | `.kiro/skills` |
 | **Qwen Code** | `~/.qwen/skills` | `.qwen/skills` |
+| **Hermes** | `~/.hermes/skills` | `.hermes/skills` |
+| **OpenClaw** | `~/.openclaw/skills` | `.openclaw/skills` |
 | **Shared Agents** | `~/.agents/skills` | `.agents/skills` |
 | **Project Repo** | - | `skills/` |
 
@@ -148,6 +151,7 @@ npx agent-skills-doctor --fix
 ```text
 usage: skills-doctor [options]
        skills-doctor diff <skill> [options]
+       skills-doctor inspect <skill> [options]
 
 Health check, linter, and token auditor for agent skills across every harness root.
 
@@ -158,6 +162,7 @@ Options:
   --dry-run         preview --sync changes without modifying files
   --harness <name>  audit catalog/budget for a specific harness (e.g. claude-code, cursor, all)
   --budget <n>      fail with exit code 1 if metadata exceeds token limit
+  --window <n>      context window size for percentage display (default: 200000)
   --top <n>         display top N skills by token cost
   --by <metric>     metric to sort top skills by: catalog (default) or payload
   --json            machine-readable output
@@ -177,6 +182,7 @@ You can persist project defaults in a `.skills-doctor.json` file at the project 
 {
   "harness": "claude-code",
   "budget": 4000,
+  "window": 200000,
   "noGlobal": true,
   "ignore": ["intentional-override"],
   "roots": ["custom/skills"]
@@ -184,8 +190,8 @@ You can persist project defaults in a `.skills-doctor.json` file at the project 
 ```
 
 ### Exit Codes
-- `0`: Clean tree, no problems found (or `diff` target found).
-- `1`: Problems detected (invalid skills, missing assets, broken symlinks, content drift, exceeded token budget, or `diff` target not found).
+- `0`: Clean tree, no problems found (`diff`/`inspect` target found).
+- `1`: Problems detected (invalid skills, missing assets, broken symlinks, content drift, exceeded token budget, or `diff`/`inspect` target not found).
 - `2`: Usage or configuration error.
 
 ---
