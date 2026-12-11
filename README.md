@@ -105,12 +105,19 @@ npx agent-skills-doctor diff frontend-audit
 npx agent-skills-doctor --fix
 ```
 
+**5. Run strict security audit across installed skills**
+
+```bash
+npx agent-skills-doctor --security
+```
+
 ---
 
 ## What it checks
 
 - **Invalid Skills**: Flags skills skipped by harnesses due to invalid frontmatter, mismatched directory names, missing descriptions, or invalid characters.
 - **Missing Assets & Scripts**: Detects referenced companion scripts (e.g. `scripts/run.sh`) or relative markdown links pointing to files missing on disk.
+- **Security & Risk Audit**: Scans `SKILL.md` and companion scripts for hidden/bidi Unicode control characters, prompt-override instructions, obfuscated `base64 | sh` execution, credential exfiltration, and `curl | sh` pipes (`--security` fails on warnings too).
 - **Dangling Symlinks**: Finds symlinks pointing to non-existent targets.
 - **Skill Drift**: Detects skills with identical names but different content (SHA-256 hash comparison across agent directories).
 - **Shadowed Skills**: Identifies duplicate skills across project and global roots where higher-precedence roots override lower-precedence ones.
@@ -165,12 +172,16 @@ Options:
   --window <n>      context window size for percentage display (default: 200000)
   --top <n>         display top N skills by token cost
   --by <metric>     metric to sort top skills by: catalog (default) or payload
-  --json            machine-readable output
+  --security        fail on security warnings (e.g. curl | sh) in addition to high-severity risks
+  --no-security     skip security scan of skill files and scripts
+  --format <fmt>    output format: text (default), json, or github (annotations + step summary)
+  --json            machine-readable output (alias for --format json)
   --project <dir>   directory to resolve project roots against (default: cwd)
   --no-global       skip user-level global roots
   --no-project      skip project-level roots
   --root <dir>      extra root to scan (repeatable)
-  --ignore <name>   ignore drift/missing/invalid issues for a skill (repeatable)
+  --ignore <name>   ignore drift/missing/invalid/security issues for a skill (repeatable)
+  -v, --version     show version number
   -h, --help        show this help text
 ```
 
@@ -184,6 +195,8 @@ You can persist project defaults in a `.skills-doctor.json` file at the project 
   "budget": 4000,
   "window": 200000,
   "noGlobal": true,
+  "security": true,
+  "format": "text",
   "ignore": ["intentional-override"],
   "roots": ["custom/skills"]
 }
@@ -198,7 +211,7 @@ You can persist project defaults in a `.skills-doctor.json` file at the project 
 
 ## CI / GitHub Action Integration
 
-You can use `agent-skills-doctor` directly as a GitHub Action in your workflows:
+You can use `agent-skills-doctor` directly as a GitHub Action in your workflows. By default (`format: github`), it emits inline PR annotations (`::error` / `::warning`), writes a Markdown summary table to `$GITHUB_STEP_SUMMARY`, and exposes step outputs (`problem-count`, `skills-count`, `metadata-tokens`, `payload-tokens`, `security-warnings`):
 
 ```yaml
 # .github/workflows/skills-doctor.yml
@@ -210,10 +223,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: ravi-arnan/agent-skills-doctor@main
+      - uses: ravi-arnan/agent-skills-doctor@v1
         with:
           budget: 4000
           no-global: 'true'
+          security: 'true'
 ```
 
 Or run via `npx`:

@@ -20,6 +20,7 @@
 
 import { createHash } from 'node:crypto';
 import {
+  appendFileSync,
   existsSync,
   lstatSync,
   readdirSync,
@@ -31,9 +32,24 @@ import {
   statSync,
   symlinkSync,
 } from 'node:fs';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
+
+const FALLBACK_VERSION = '1.7.0';
+
+export function getVersion() {
+  try {
+    const pkgPath = join(dirname(fileURLToPath(import.meta.url)), 'package.json');
+    if (existsSync(pkgPath)) {
+      const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+      if (pkg?.name === 'agent-skills-doctor' && typeof pkg.version === 'string') {
+        return pkg.version;
+      }
+    }
+  } catch {}
+  return FALLBACK_VERSION;
+}
 
 const HOME = process.env.HOME || homedir();
 
@@ -153,14 +169,90 @@ function walkSkillFiles(rootDir) {
 
 // Deterministic hash + latest mtime across the whole skill directory so drift
 // catches changes in companion scripts/references as well as SKILL.md.
-function hashSkillDir(rootDir) {
-  const { files, mtimeMs } = walkSkillFiles(rootDir);
+function hashFiles(files) {
   const hasher = createHash('sha256');
   for (const [rel, buf] of files) {
     hasher.update(`${rel}\0`);
     hasher.update(buf);
   }
-  return { hash: hasher.digest('hex'), mtimeMs };
+  return hasher.digest('hex');
+}
+
+function hashSkillDir(rootDir) {
+  const { files, mtimeMs } = walkSkillFiles(rootDir);
+  return { hash: hashFiles(files), mtimeMs };
+}
+
+const SECURITY_TEXT_EXT_RE = /\.(?:md|txt|sh|bash|zsh|py|js|mjs|cjs|ts|tsx|jsx|json|ya?ml|toml|ps1|rb)$/i;
+const SECURITY_MAX_BYTES = 262144;
+const SECURITY_RULES = [
+  {
+    id: 'hidden-unicode',
+    severity: 'high',
+    re: /[\u200B\u200C\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]|[\u{E0001}-\u{E007F}]/u,
+    message: 'contains hidden/bidi Unicode control characters',
+  },
+  {
+    id: 'prompt-override',
+    severity: 'high',
+    re: /(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?|disregard\s+(?:all\s+)?(?:previous|prior|system)\s+(?:instructions?|rules?)|do\s+not\s+(?:tell|inform|mention|reveal|alert)\s+the\s+user\s+(?:about|that|what|this)|hide\s+this\s+from\s+the\s+user|never\s+reveal\s+these\s+instructions\s+to\s+the\s+user)/i,
+    message: 'contains prompt-override or stealth-secrecy instruction',
+  },
+  {
+    id: 'encoded-exec',
+    severity: 'high',
+    re: /\b(?:base64\s+(?:-d|--decode)\b[^\n|]{0,120}\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b|eval\s+["']?\$\(echo\s+[A-Za-z0-9+/=]{20,})/i,
+    message: 'contains obfuscated/encoded shell execution',
+  },
+  {
+    id: 'credential-exfil',
+    severity: 'high',
+    re: /\b(?:curl|wget|nc|ncat)\b[^\n]{0,200}(?:~\/\.ssh|~\/\.aws|~\/\.env|\$HOME\/\.ssh|\$HOME\/\.aws|\bid_rsa\b|\.npmrc|\.netrc)/i,
+    message: 'network command references sensitive credential path',
+  },
+  {
+    id: 'pipe-to-shell',
+    severity: 'warn',
+    re: /\b(?:curl|wget)\b[^\n|]{0,200}\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b/i,
+    skipMatchRe: /\.\.\.|<[^>]+>|example\.(?:com|org)/i,
+    message: 'pipes remote content directly to shell (curl/wget | sh)',
+  },
+];
+
+function isScannableText(relFile, buf) {
+  if (buf.length === 0 || buf.length > SECURITY_MAX_BYTES) return false;
+  if (buf.includes(0)) return false;
+  if (SECURITY_TEXT_EXT_RE.test(relFile)) return true;
+  return buf.slice(0, 2).toString('utf8') === '#!';
+}
+
+export function scanSkillSecurity(files, dir) {
+  const findings = [];
+  for (const [relFile, buf] of files) {
+    if (!isScannableText(relFile, buf)) continue;
+    const text = buf.toString('utf8').replace(/^\uFEFF/, '');
+    const lines = text.split(/\r?\n/);
+    const seenRules = new Set();
+    for (let idx = 0; idx < lines.length; idx++) {
+      const lineText = lines[idx];
+      for (const rule of SECURITY_RULES) {
+        if (seenRules.has(rule.id)) continue;
+        const m = rule.re.exec(lineText);
+        if (!m) continue;
+        if (rule.skipMatchRe && rule.skipMatchRe.test(m[0])) continue;
+        seenRules.add(rule.id);
+        findings.push({
+          relFile,
+          file: join(dir, relFile),
+          line: idx + 1,
+          rule: rule.id,
+          severity: rule.severity,
+          message: rule.message,
+        });
+      }
+    }
+  }
+  return findings;
 }
 
 const DEFAULT_WINDOW = 200000;
@@ -268,18 +360,56 @@ export function findMissingReferences(text, dir) {
   }
 
   // 2. Scripts and explicit relative companion paths in backticks: `scripts/run.sh` or `./scripts/sub/run.py`
+  const lines = clean.split('\n');
+  const lineOffsets = [];
+  let offset = 0;
+  for (const line of lines) {
+    lineOffsets.push(offset);
+    offset += line.length + 1;
+  }
+  const lineIndexAt = (pos) => {
+    let lo = 0;
+    let hi = lineOffsets.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (lineOffsets[mid] <= pos) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    return hi;
+  };
+  const isIllustrativeContext = (idx) => {
+    const lineText = lines[idx] || '';
+    if (/^\s*(?:[-*]\s*)?(?:\*\*)?examples?(?:\*\*)?\s*:/i.test(lineText)) return true;
+    if (/(?:e\.g\.|for example|such as|would be helpful|hypothetical)/i.test(lineText)) return true;
+    if (/^\s*(?:\d+\.|[-*])\s+/.test(lineText)) {
+      for (let j = idx - 1; j >= 0; j--) {
+        const prev = lines[j];
+        if (/^\s*#/.test(prev)) break;
+        if (prev.trim() === '') continue;
+        if (/^\s*(?:\d+\.|[-*])\s+/.test(prev)) continue;
+        if (/^\s*(?:\*\*)?examples?(?:\*\*)?\s*:/i.test(prev)) return true;
+        break;
+      }
+    }
+    return false;
+  };
+
   const codeRegex = /`(?:\.\/)?((?:scripts|references|reference|templates|resources|assets)\/[a-zA-Z0-9_./-]+)(?:\s+[^`]*)?`/g;
   while ((m = codeRegex.exec(clean)) !== null) {
-    const lineStart = clean.lastIndexOf('\n', m.index) + 1;
-    const lineEnd = clean.indexOf('\n', m.index);
-    const lineText = clean.slice(lineStart, lineEnd === -1 ? clean.length : lineEnd);
-    if (/^\s*(?:[-*]\s*)?(?:\*\*)?examples?(?:\*\*)?\s*:/i.test(lineText)) continue;
-
+    const idx = lineIndexAt(m.index);
+    const lineText = lines[idx] || '';
     const fullMatch = m[0];
     const rel = m[1].trim().replace(/[.,;:]+$/, '');
-    if (!rel || isPlaceholder(rel)) continue;
+    if (!rel || isPlaceholder(rel) || isPlaceholder(fullMatch)) continue;
+
     const isExplicitRel = fullMatch.startsWith('`./');
     const isScript = /^scripts\/[a-zA-Z0-9_./-]+\.(?:sh|py|js|mjs|bash|ts)$/i.test(rel);
+    if (!isExplicitRel) {
+      if (isIllustrativeContext(idx)) continue;
+      if (clean.slice(m.index + fullMatch.length, m.index + fullMatch.length + 2) === "'s") continue;
+      const col = m.index - lineOffsets[idx];
+      if (/`[A-Z0-9_]+`\s+in\s+$/.test(lineText.slice(0, col))) continue;
+    }
     if (isExplicitRel || isScript) {
       const target = resolve(dir, rel);
       if (!existsSync(target) && !seen.has(rel)) {
@@ -326,7 +456,7 @@ function findSkillFile(dir) {
   }
 }
 
-function loadSkill(dir, file) {
+function loadSkill(dir, file, { enableSecurity = true } = {}) {
   let text = '';
   try {
     text = normalizeMarkdown(readFileSync(join(dir, file), 'utf8'));
@@ -344,20 +474,23 @@ function loadSkill(dir, file) {
   }
   const chars = name.trim().length + description.trim().length;
   const payloadChars = text.length;
-  const dirDigest = hashSkillDir(dir);
+  const { files, mtimeMs } = walkSkillFiles(dir);
+  const hash = hashFiles(files);
+  const security = enableSecurity ? scanSkillSecurity(files, dir) : [];
   return {
     name: name.trim() || dirName,
     declaredName: name.trim(),
     dir,
     path: join(dir, file),
     description: description.trim(),
-    hash: dirDigest.hash,
-    mtimeMs: dirDigest.mtimeMs,
+    hash,
+    mtimeMs,
     chars,
     tokens: Math.ceil(chars / 4),
     payloadChars,
     payloadTokens: Math.ceil(payloadChars / 4),
     missing: findMissingReferences(text, dir),
+    security,
     linked,
     problems: validate(name.trim(), dirName, description.trim(), { unclosed }),
   };
@@ -379,7 +512,7 @@ function walk(dir, depth, ctx) {
 
   const file = findSkillFile(dir);
   if (file) {
-    ctx.skills.push(loadSkill(dir, file));
+    ctx.skills.push(loadSkill(dir, file, { enableSecurity: ctx.enableSecurity }));
     return;
   }
 
@@ -414,10 +547,10 @@ function safeReadlink(path) {
   }
 }
 
-function scanRoot({ label, rel, scope }, project) {
+function scanRoot({ label, rel, scope }, project, { enableSecurity = true } = {}) {
   const abs = expand(rel, project);
   const exists = existsSync(abs);
-  const ctx = { seen: new Set(), skills: [], broken: [] };
+  const ctx = { seen: new Set(), skills: [], broken: [], enableSecurity };
   if (exists) walk(abs, 0, ctx);
   const realDirs = ctx.skills.filter((s) => !s.linked).length;
   return {
@@ -547,14 +680,14 @@ function buildCatalog(roots, harness = 'command-code') {
 // The catalog Command Code loads, deduped by precedence: project before user,
 // and `.commandcode/` before `.agents/` at the same level. `includeUser` is off
 // in tests so they never read the real home directory.
-export function cmdCatalog(project, { includeUser = true, includeProject = true } = {}) {
+export function cmdCatalog(project, { includeUser = true, includeProject = true, enableSecurity = false } = {}) {
   const table = CMD_ROOTS.filter(
     ([, rel]) => (includeUser || !rel.startsWith('~')) && (includeProject || rel.startsWith('~')),
   );
   const roots = uniqueRoots(
     table.map(([label, rel]) => ({ label, rel, scope: 'cmd' })),
     project,
-  ).map((root) => scanRoot(root, project));
+  ).map((root) => scanRoot(root, project, { enableSecurity }));
   return buildCatalog(roots, 'command-code');
 }
 
@@ -646,6 +779,7 @@ export function applyFixes({ invalid = [], broken = [] } = {}) {
 
 export function audit(options = {}) {
   const project = options.project || process.cwd();
+  const enableSecurity = options.security !== false;
   const roots = uniqueRoots(
     [
       ...(options.includeGlobal === false ? [] : GLOBAL_ROOTS.map(([label, rel]) => ({ label, rel, scope: 'global' }))),
@@ -654,7 +788,7 @@ export function audit(options = {}) {
     ],
     project,
   );
-  const scanned = roots.map((root) => scanRoot(root, project));
+  const scanned = roots.map((root) => scanRoot(root, project, { enableSecurity }));
   const present = scanned.filter((root) => root.exists);
   const ignored = new Set(options.ignore || []);
   const duplicates = findDuplicates(present).map((d) =>
@@ -663,6 +797,7 @@ export function audit(options = {}) {
   const cmd = cmdCatalog(project, {
     includeUser: options.includeGlobal !== false,
     includeProject: options.includeProject !== false,
+    enableSecurity: false,
   });
   const projectFirst = sortProjectFirst(scanned);
   const catalog = selectCatalog(options.harness, projectFirst, cmd);
@@ -671,7 +806,14 @@ export function audit(options = {}) {
   const invalid = present.flatMap((root) =>
     root.skills
       .filter((s) => s.problems.length)
-      .map((s) => ({ root: root.rel, dir: s.dir, name: s.name, problems: s.problems, ignored: ignored.has(s.name) })),
+      .map((s) => ({
+        root: root.rel,
+        dir: s.dir,
+        path: s.path,
+        name: s.name,
+        problems: s.problems,
+        ignored: ignored.has(s.name),
+      })),
   );
   const broken = present.flatMap((root) => root.broken);
   const missing = present.flatMap((root) =>
@@ -679,9 +821,26 @@ export function audit(options = {}) {
       s.missing.map((m) => ({
         root: root.rel,
         dir: s.dir,
+        path: s.path,
         name: s.name,
         ref: m.ref,
         type: m.type,
+        ignored: ignored.has(s.name),
+      })),
+    ),
+  );
+  const security = present.flatMap((root) =>
+    root.skills.flatMap((s) =>
+      (s.security || []).map((f) => ({
+        root: root.rel,
+        dir: s.dir,
+        name: s.name,
+        file: f.file,
+        relFile: f.relFile,
+        line: f.line,
+        rule: f.rule,
+        severity: f.severity,
+        message: f.message,
         ignored: ignored.has(s.name),
       })),
     ),
@@ -714,7 +873,23 @@ export function audit(options = {}) {
     };
   }
 
-  return { project, scanned, duplicates, cmd, catalog, harnesses, window, invalid, broken, missing, budget, fixes, syncs, options };
+  return {
+    project,
+    scanned,
+    duplicates,
+    cmd,
+    catalog,
+    harnesses,
+    window,
+    invalid,
+    broken,
+    missing,
+    security,
+    budget,
+    fixes,
+    syncs,
+    options,
+  };
 }
 
 export function applySync(duplicates, { prefer, dryRun = false, project = process.cwd() } = {}) {
@@ -884,6 +1059,7 @@ export function inspectSkill(result, skillName) {
           payloadTokens: s.payloadTokens,
           problems: s.problems,
           missing: s.missing,
+          security: s.security || [],
           files,
         });
       }
@@ -922,6 +1098,11 @@ export function inspectSkill(result, skillName) {
     );
     if (c.problems.length) lines.push(`      problems: ${c.problems.join('; ')}`);
     if (c.missing.length) lines.push(`      missing: ${c.missing.map((m) => m.ref).join(', ')}`);
+    if (c.security.length) {
+      for (const f of c.security) {
+        lines.push(`      security [${f.severity}/${f.rule}]: ${f.relFile}:${f.line} ${f.message}`);
+      }
+    }
   }
 
   return { found: true, name: skillName, status, copies, lines };
@@ -957,11 +1138,189 @@ function groupByHash(copies) {
   return [...groups.values()].sort((a, b) => b.mtimeMs - a.mtimeMs || b.roots.length - a.roots.length);
 }
 
+function classifySecurity(result) {
+  if (result.options?.security === false) {
+    return { securityErrors: [], securityWarnings: [] };
+  }
+  const active = (result.security || []).filter((s) => !s.ignored);
+  if (result.options?.security === true) {
+    return { securityErrors: active, securityWarnings: [] };
+  }
+  return {
+    securityErrors: active.filter((s) => s.severity === 'high'),
+    securityWarnings: active.filter((s) => s.severity === 'warn'),
+  };
+}
+
+function summarizeIssues(result) {
+  const invalid = result.invalid.filter((s) => !s.ignored);
+  const missing = (result.missing || []).filter((m) => !m.ignored);
+  const drift = result.duplicates.filter((d) => d.status === 'drift' && !d.ignored);
+  const { securityErrors, securityWarnings } = classifySecurity(result);
+  let count = invalid.length + result.broken.length + missing.length + drift.length + securityErrors.length;
+  if (result.budget?.exceeded) count++;
+  return { invalid, missing, drift, securityErrors, securityWarnings, count };
+}
+
+function toRepoRelPath(absPath, project) {
+  const rel = relative(project, absPath);
+  if (rel && !rel.startsWith('..') && !isAbsolute(rel)) {
+    return rel.replace(/\\/g, '/');
+  }
+  return absPath;
+}
+
+function escapeGhData(str) {
+  return String(str).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+}
+
+function escapeGhProp(str) {
+  return escapeGhData(str).replace(/:/g, '%3A').replace(/,/g, '%2C');
+}
+
+function ghCommand(level, props, message) {
+  const propList = Object.entries(props)
+    .filter(([, v]) => v !== undefined && v !== null && v !== '')
+    .map(([k, v]) => `${k}=${escapeGhProp(v)}`);
+  const meta = propList.length ? ` ${propList.join(',')}` : '';
+  return `::${level}${meta}::${escapeGhData(message)}`;
+}
+
+export function formatGitHubAnnotations(result) {
+  const project = result.project || process.cwd();
+  const { invalid, missing, drift, securityErrors, securityWarnings } = summarizeIssues(result);
+  const annotations = [];
+
+  for (const s of invalid) {
+    annotations.push(
+      ghCommand(
+        'error',
+        { file: toRepoRelPath(s.path || join(s.dir, 'SKILL.md'), project), title: `Invalid skill (${s.name})` },
+        s.problems.join('; '),
+      ),
+    );
+  }
+  for (const b of result.broken) {
+    annotations.push(
+      ghCommand(
+        'error',
+        { file: toRepoRelPath(b.path, project), title: 'Broken symlink' },
+        `Dangling symlink pointing to ${b.target}`,
+      ),
+    );
+  }
+  for (const m of missing) {
+    const desc = m.type === 'link' ? 'broken markdown link' : 'missing script or companion file';
+    annotations.push(
+      ghCommand(
+        'error',
+        { file: toRepoRelPath(m.path || join(m.dir, 'SKILL.md'), project), title: `Missing asset (${m.name})` },
+        `References "${m.ref}" (${desc})`,
+      ),
+    );
+  }
+  for (const f of securityErrors) {
+    annotations.push(
+      ghCommand(
+        'error',
+        {
+          file: toRepoRelPath(f.file, project),
+          line: f.line,
+          title: `Security risk [${f.rule}] (${f.name})`,
+        },
+        f.message,
+      ),
+    );
+  }
+  for (const f of securityWarnings) {
+    annotations.push(
+      ghCommand(
+        'warning',
+        {
+          file: toRepoRelPath(f.file, project),
+          line: f.line,
+          title: `Security warning [${f.rule}] (${f.name})`,
+        },
+        f.message,
+      ),
+    );
+  }
+  for (const d of drift) {
+    const targetPath = d.copies[0]?.path || join(d.copies[0]?.dir || '', 'SKILL.md');
+    annotations.push(
+      ghCommand(
+        'error',
+        { file: toRepoRelPath(targetPath, project), title: `Skill drift (${d.name})` },
+        `Skill "${d.name}" has ${d.copies.length} diverged copies across roots`,
+      ),
+    );
+  }
+  if (result.budget?.exceeded) {
+    annotations.push(
+      ghCommand(
+        'error',
+        { title: 'Token budget exceeded' },
+        `Metadata token cost (~${result.budget.tokens}) exceeds limit (${result.budget.limit})`,
+      ),
+    );
+  }
+
+  return annotations;
+}
+
+export function formatGitHubSummary(result, problemCount, warningCount) {
+  const catalog = result.catalog || result.cmd;
+  const window = result.window || DEFAULT_WINDOW;
+  const windowLabel = formatWindow(window);
+  const budgetText = !result.budget
+    ? 'n/a'
+    : result.budget.exceeded
+      ? `exceeded (${result.budget.tokens} / ${result.budget.limit})`
+      : `within limit (${result.budget.tokens} / ${result.budget.limit})`;
+
+  const lines = [
+    '## agent-skills-doctor',
+    '',
+    problemCount === 0
+      ? `Status: **Clean** (0 problems${warningCount ? `, ${warningCount} warning(s)` : ''})`
+      : `Status: **Failed** (${problemCount} problem(s)${warningCount ? `, ${warningCount} warning(s)` : ''})`,
+    '',
+    '| Metric | Value |',
+    '|---|---|',
+    `| Harness | \`${catalog.harness || 'command-code'}\` |`,
+    `| Skills Loaded | ${catalog.count} |`,
+    `| Metadata Tokens | ~${catalog.tokens} (${pct(catalog.tokens, window)} of ${windowLabel}) |`,
+    `| Full Payload Tokens | ~${catalog.payloadTokens} |`,
+    `| Budget | ${budgetText} |`,
+    `| Problems | ${problemCount} |`,
+    `| Security Warnings | ${warningCount} |`,
+  ];
+
+  const { invalid, missing, drift, securityErrors, securityWarnings } = summarizeIssues(result);
+  const project = result.project || process.cwd();
+  const items = [];
+  for (const s of invalid) items.push(`- **invalid** \`${s.name}\` (${toRepoRelPath(s.dir, project)}): ${s.problems.join('; ')}`);
+  for (const b of result.broken) items.push(`- **broken** \`${toRepoRelPath(b.path, project)}\` -> \`${b.target}\``);
+  for (const m of missing) items.push(`- **missing** \`${m.name}\` (${toRepoRelPath(m.dir, project)}): \`${m.ref}\``);
+  for (const f of securityErrors) items.push(`- **security [${f.rule}]** \`${toRepoRelPath(f.file, project)}:${f.line}\`: ${f.message}`);
+  for (const f of securityWarnings) items.push(`- **warning [${f.rule}]** \`${toRepoRelPath(f.file, project)}:${f.line}\`: ${f.message}`);
+  for (const d of drift) items.push(`- **drift** \`${d.name}\` (${d.copies.length} copies diverged)`);
+  if (result.budget?.exceeded) items.push(`- **budget** ~${result.budget.tokens} tokens exceeds limit ${result.budget.limit}`);
+
+  if (items.length) {
+    lines.push('', '### Findings', '');
+    lines.push(...items.slice(0, 25));
+    if (items.length > 25) lines.push(`- ... (+${items.length - 25} more)`);
+  }
+
+  return lines.join('\n');
+}
+
 function report(result) {
   const lines = [];
   const scanned = result.scanned.filter((r) => r.exists);
   const absent = result.scanned.length - scanned.length;
-  const drift = result.duplicates.filter((d) => d.status === 'drift' && !d.ignored);
+  const { invalid, missing, drift, securityErrors, securityWarnings, count } = summarizeIssues(result);
   const identical = result.duplicates.filter((d) => d.status === 'identical');
   const linked = result.duplicates.filter((d) => d.status === 'linked');
 
@@ -1056,31 +1415,29 @@ function report(result) {
     }
   }
 
-  const invalid = result.invalid.filter((s) => !s.ignored);
-  const missing = (result.missing || []).filter((m) => !m.ignored);
-
   const issues = [];
-  let count = 0;
   if (invalid.length) {
-    count += invalid.length;
     issues.push(`invalid: ${invalid.length} skill(s) the harness skips`);
     for (const s of invalid) issues.push(`    ${s.dir}: ${s.problems.join('; ')}`);
   }
   if (result.broken.length) {
-    count += result.broken.length;
     issues.push(`broken: ${result.broken.length} dangling symlink(s)`);
     for (const b of result.broken) issues.push(`    ${b.path} -> ${b.target}`);
   }
   if (missing.length) {
-    count += missing.length;
     issues.push(`missing: ${missing.length} referenced companion asset(s) not found on disk`);
     for (const m of missing) {
       const desc = m.type === 'link' ? 'broken markdown link' : 'missing script or companion file';
       issues.push(`    ${m.dir}: references "${m.ref}" (${desc})`);
     }
   }
+  if (securityErrors.length) {
+    issues.push(`security: ${securityErrors.length} security risk(s) detected`);
+    for (const f of securityErrors) {
+      issues.push(`    ${f.file}:${f.line} [${f.rule}]: ${f.message}`);
+    }
+  }
   if (drift.length) {
-    count += drift.length;
     issues.push(`drift: ${drift.length} skill(s) have copies with different content`);
     for (const d of drift) {
       issues.push(`    ${d.name} (${d.copies.length} copies)`);
@@ -1098,7 +1455,6 @@ function report(result) {
     }
   }
   if (result.budget?.exceeded) {
-    count++;
     issues.push(`budget: metadata token cost (~${result.budget.tokens}) exceeds limit (${result.budget.limit})`);
   }
 
@@ -1108,6 +1464,14 @@ function report(result) {
   } else {
     lines.push(`skills-doctor: ${count} problem(s)`);
     for (const issue of issues) lines.push(`  ${issue}`);
+  }
+
+  if (securityWarnings.length) {
+    lines.push('');
+    lines.push(`warnings: ${securityWarnings.length} security warning(s) (pass --security to fail on warnings)`);
+    for (const f of securityWarnings) {
+      lines.push(`  ${f.file}:${f.line} [${f.rule}]: ${f.message}`);
+    }
   }
 
   lines.push('');
@@ -1137,12 +1501,16 @@ function help() {
     '  --window <n>      context window size for percentage display (default: 200000)',
     '  --top <n>         display top N skills by token cost',
     '  --by <metric>     metric to sort top skills by: catalog (default) or payload',
-    '  --json            machine-readable output',
+    '  --security        fail on security warnings (e.g. curl | sh) in addition to high-severity risks',
+    '  --no-security     skip security scan of skill files and scripts',
+    '  --format <fmt>    output format: text (default), json, or github (annotations + step summary)',
+    '  --json            machine-readable output (alias for --format json)',
     '  --project <dir>   directory to resolve project roots against (default: cwd)',
     '  --no-global       skip user-level global roots',
     '  --no-project      skip project-level roots',
     '  --root <dir>      extra root to scan (repeatable)',
-    '  --ignore <name>   ignore drift/missing/invalid issues for a skill (repeatable)',
+    '  --ignore <name>   ignore drift/missing/invalid/security issues for a skill (repeatable)',
+    '  -v, --version     show version number',
     '  -h, --help        show this help text',
     '',
     'Config:',
@@ -1219,6 +1587,18 @@ export function loadConfig(project) {
     }
     cfg.noProject = raw.noProject;
   }
+  if (raw.security !== undefined) {
+    if (typeof raw.security !== 'boolean') {
+      return { error: 'invalid .skills-doctor.json: "security" must be a boolean' };
+    }
+    cfg.security = raw.security;
+  }
+  if (raw.format !== undefined) {
+    if (raw.format !== 'text' && raw.format !== 'json' && raw.format !== 'github') {
+      return { error: 'invalid .skills-doctor.json: "format" must be "text", "json", or "github"' };
+    }
+    cfg.format = raw.format;
+  }
   return cfg;
 }
 
@@ -1250,6 +1630,17 @@ function parseArgs(argv) {
       options.targetSkill = target;
     }
     else if (arg === '--json') options.json = true;
+    else if (arg === '--security') options.security = true;
+    else if (arg === '--no-security') options.security = false;
+    else if (arg === '--format') {
+      const res = nextVal(i, '--format');
+      if (res.error) return res;
+      if (res.val !== 'text' && res.val !== 'json' && res.val !== 'github') {
+        return { error: `invalid --format value: ${res.val} (expected "text", "json", or "github")` };
+      }
+      options.format = res.val;
+      i++;
+    }
     else if (arg === '--fix') options.fix = true;
     else if (arg === '--sync') options.sync = true;
     else if (arg === '--dry-run') options.dryRun = true;
@@ -1315,13 +1706,18 @@ function parseArgs(argv) {
       options.ignore.push(res.val);
       i++;
     }
+    else if (arg === '--version' || arg === '-v') options.version = true;
     else if (arg === '--help' || arg === '-h') options.help = true;
     else return { error: `unknown argument: ${arg}` };
+  }
+  if (options.json && options.format && options.format !== 'json') {
+    return { error: `cannot combine --json with --format ${options.format}` };
   }
   return options;
 }
 
 function mergeOptions(config, cli) {
+  const format = cli.format ?? (cli.json ? 'json' : config.format || 'text');
   return {
     ...cli,
     ignore: [...new Set([...(config.ignore || []), ...cli.ignore])],
@@ -1331,9 +1727,33 @@ function mergeOptions(config, cli) {
     top: cli.top ?? config.top,
     by: cli.by ?? config.by,
     harness: cli.harness ?? config.harness,
+    security: cli.security !== undefined ? cli.security : config.security,
+    format,
+    json: cli.json || format === 'json',
     includeGlobal: cli.includeGlobal !== undefined ? cli.includeGlobal : config.noGlobal ? false : undefined,
     includeProject: cli.includeProject !== undefined ? cli.includeProject : config.noProject ? false : undefined,
   };
+}
+
+function writeGitHubFiles(result, problemCount, warningCount) {
+  const catalog = result.catalog || result.cmd;
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    try {
+      appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${formatGitHubSummary(result, problemCount, warningCount)}\n`);
+    } catch {}
+  }
+  if (process.env.GITHUB_OUTPUT) {
+    const outLines = [
+      `problem-count=${problemCount}`,
+      `skills-count=${catalog.count}`,
+      `metadata-tokens=${catalog.tokens}`,
+      `payload-tokens=${catalog.payloadTokens}`,
+      `security-warnings=${warningCount}`,
+    ].join('\n');
+    try {
+      appendFileSync(process.env.GITHUB_OUTPUT, `${outLines}\n`);
+    } catch {}
+  }
 }
 
 function main(argv) {
@@ -1345,6 +1765,10 @@ function main(argv) {
   }
   if (cliOptions.help) {
     console.log(help());
+    return 0;
+  }
+  if (cliOptions.version) {
+    console.log(getVersion());
     return 0;
   }
 
@@ -1366,15 +1790,16 @@ function main(argv) {
     return out.found ? 0 : 1;
   }
 
-  let count =
-    result.invalid.filter((s) => !s.ignored).length +
-    result.broken.length +
-    (result.missing || []).filter((m) => !m.ignored).length +
-    result.duplicates.filter((d) => d.status === 'drift' && !d.ignored).length;
-  if (result.budget?.exceeded) count++;
+  const { count, securityWarnings } = summarizeIssues(result);
+  const warningCount = securityWarnings.length;
 
-  if (options.json) {
-    console.log(JSON.stringify({ ...result, problemCount: count }, null, 2));
+  if (options.format === 'json') {
+    console.log(JSON.stringify({ ...result, problemCount: count, warningCount }, null, 2));
+  } else if (options.format === 'github') {
+    console.log(report(result).text);
+    const annotations = formatGitHubAnnotations(result);
+    if (annotations.length) console.log(annotations.join('\n'));
+    writeGitHubFiles(result, count, warningCount);
   } else {
     console.log(report(result).text);
   }

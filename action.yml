@@ -40,11 +40,41 @@ inputs:
     description: 'Automatically fix safe issues like directory name mismatches and dangling symlinks'
     required: false
     default: 'false'
+  security:
+    description: 'Fail with exit code 1 on security warnings (e.g. curl | sh) as well as high-severity risks'
+    required: false
+    default: 'false'
+  no-security:
+    description: 'Skip security scan of skill files and scripts'
+    required: false
+    default: 'false'
+  format:
+    description: 'Output format: text, json, or github (annotations + step summary)'
+    required: false
+    default: 'github'
+
+outputs:
+  problem-count:
+    description: 'Total number of problems detected'
+    value: ${{ steps.doctor.outputs.problem-count }}
+  skills-count:
+    description: 'Number of skills loaded in the audited catalog'
+    value: ${{ steps.doctor.outputs.skills-count }}
+  metadata-tokens:
+    description: 'Estimated catalog metadata token cost'
+    value: ${{ steps.doctor.outputs.metadata-tokens }}
+  payload-tokens:
+    description: 'Estimated full activation payload token cost'
+    value: ${{ steps.doctor.outputs.payload-tokens }}
+  security-warnings:
+    description: 'Number of non-fatal security warnings detected'
+    value: ${{ steps.doctor.outputs.security-warnings }}
 
 runs:
   using: 'composite'
   steps:
     - name: Run agent-skills-doctor
+      id: doctor
       shell: bash
       env:
         INPUT_PROJECT: ${{ inputs.project }}
@@ -57,6 +87,9 @@ runs:
         INPUT_BY: ${{ inputs.by }}
         INPUT_IGNORE: ${{ inputs.ignore }}
         INPUT_FIX: ${{ inputs.fix }}
+        INPUT_SECURITY: ${{ inputs.security }}
+        INPUT_NO_SECURITY: ${{ inputs.no-security }}
+        INPUT_FORMAT: ${{ inputs.format }}
       run: |
         ARGS=(--project "$INPUT_PROJECT")
         if [ "$INPUT_NO_GLOBAL" = "true" ]; then
@@ -89,5 +122,14 @@ runs:
         fi
         if [ "$INPUT_FIX" = "true" ]; then
           ARGS+=(--fix)
+        fi
+        if [ "$INPUT_SECURITY" = "true" ]; then
+          ARGS+=(--security)
+        fi
+        if [ "$INPUT_NO_SECURITY" = "true" ]; then
+          ARGS+=(--no-security)
+        fi
+        if [ -n "$INPUT_FORMAT" ]; then
+          ARGS+=(--format "$INPUT_FORMAT")
         fi
         node "${{ github.action_path }}/cli.mjs" "${ARGS[@]}"
