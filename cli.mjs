@@ -21,8 +21,10 @@
 import { createHash } from 'node:crypto';
 import {
   appendFileSync,
+  chmodSync,
   existsSync,
   lstatSync,
+  mkdirSync,
   readdirSync,
   readFileSync,
   readlinkSync,
@@ -31,12 +33,13 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  writeFileSync,
 } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 
-const FALLBACK_VERSION = '1.7.0';
+const FALLBACK_VERSION = '1.8.0';
 
 export function getVersion() {
   try {
@@ -128,6 +131,7 @@ const IGNORED_DIRS = new Set(['.git', 'node_modules']);
 
 function walkSkillFiles(rootDir) {
   const files = new Map();
+  const modes = new Map();
   const visited = new Set();
   let latestMtime = 0;
 
@@ -157,6 +161,7 @@ function walkSkillFiles(rootDir) {
       } else if (stats.isFile()) {
         try {
           files.set(rel, readFileSync(full));
+          modes.set(rel, stats.mode);
           if (stats.mtimeMs > latestMtime) latestMtime = stats.mtimeMs;
         } catch {}
       }
@@ -164,7 +169,7 @@ function walkSkillFiles(rootDir) {
   }
 
   walkDir(rootDir, '');
-  return { files, mtimeMs: latestMtime };
+  return { files, modes, mtimeMs: latestMtime };
 }
 
 // Deterministic hash + latest mtime across the whole skill directory so drift
@@ -456,7 +461,93 @@ function findSkillFile(dir) {
   }
 }
 
-function loadSkill(dir, file, { enableSecurity = true } = {}) {
+const DEFAULT_MAX_LINES = 500;
+const ASSET_DIR_RE = /^(?:scripts|references|reference|templates|resources|assets)\//i;
+const VALID_LINT_RULES = new Set(['bloat', 'weak-description', 'orphan-asset', 'non-executable']);
+
+export function lintSkill({ dir, file = 'SKILL.md', description = '', text = '', files = new Map(), modes = new Map(), maxLines = DEFAULT_MAX_LINES }) {
+  const findings = [];
+  const skillPath = join(dir, file);
+  const lineCount = text ? text.split('\n').length : 0;
+
+  if (lineCount > maxLines) {
+    findings.push({
+      rule: 'bloat',
+      severity: 'warn',
+      relFile: file,
+      file: skillPath,
+      line: maxLines + 1,
+      message: `SKILL.md has ${lineCount} lines (exceeds ${maxLines}); move detailed docs into references/`,
+    });
+  }
+
+  if (description && description.length < 12) {
+    findings.push({
+      rule: 'weak-description',
+      severity: 'warn',
+      relFile: file,
+      file: skillPath,
+      line: 1,
+      message: `description is short (${description.length} chars); include clear trigger phrases`,
+    });
+  }
+
+  // Collect searchable text across all scannable files (excluding the candidate itself when checking orphans)
+  const textByRel = new Map();
+  for (const [rel, buf] of files) {
+    if (isScannableText(rel, buf)) {
+      textByRel.set(rel, buf.toString('utf8'));
+    }
+  }
+
+  for (const [rel, buf] of files) {
+    const base = basename(rel);
+    if (base.startsWith('.') || base === '__init__.py' || base === 'package.json') continue;
+    const ext = extname(base);
+    const stem = /\.(?:py|js|mjs|cjs|ts)$/i.test(ext) ? base.slice(0, -ext.length) : '';
+
+    if (ASSET_DIR_RE.test(rel) && !/\.pyc$/i.test(rel)) {
+      let referenced = false;
+      for (const [otherRel, otherText] of textByRel) {
+        if (otherRel === rel) continue;
+        if (otherText.includes(rel) || otherText.includes(base) || (stem && otherText.includes(stem))) {
+          referenced = true;
+          break;
+        }
+      }
+      if (!referenced) {
+        findings.push({
+          rule: 'orphan-asset',
+          severity: 'warn',
+          relFile: rel,
+          file: join(dir, rel),
+          line: 1,
+          message: `companion file "${rel}" is not referenced in SKILL.md or scripts`,
+        });
+      }
+    }
+
+    if (process.platform !== 'win32') {
+      const isShellOrExtless = /\.(?:sh|bash|zsh)$/i.test(rel) || (/^scripts\//i.test(rel) && !ext);
+      const hasShebang = buf.length >= 2 && buf[0] === 0x23 && buf[1] === 0x21;
+      const mode = modes.get(rel);
+      if (isShellOrExtless && hasShebang && typeof mode === 'number' && (mode & 0o111) === 0) {
+        findings.push({
+          rule: 'non-executable',
+          severity: 'warn',
+          relFile: rel,
+          file: join(dir, rel),
+          line: 1,
+          message: `script "${rel}" has shebang (#!) but lacks executable permission (+x)`,
+        });
+      }
+    }
+  }
+
+  return findings;
+}
+
+function loadSkill(dir, file, { enableSecurity = true, enableLint = true, maxLines = DEFAULT_MAX_LINES } = {}) {
   let text = '';
   try {
     text = normalizeMarkdown(readFileSync(join(dir, file), 'utf8'));
@@ -474,9 +565,12 @@ function loadSkill(dir, file, { enableSecurity = true } = {}) {
   }
   const chars = name.trim().length + description.trim().length;
   const payloadChars = text.length;
-  const { files, mtimeMs } = walkSkillFiles(dir);
+  const { files, modes, mtimeMs } = walkSkillFiles(dir);
   const hash = hashFiles(files);
   const security = enableSecurity ? scanSkillSecurity(files, dir) : [];
+  const lint = enableLint
+    ? lintSkill({ dir, file, description: description.trim(), text, files, modes, maxLines })
+    : [];
   return {
     name: name.trim() || dirName,
     declaredName: name.trim(),
@@ -489,8 +583,10 @@ function loadSkill(dir, file, { enableSecurity = true } = {}) {
     tokens: Math.ceil(chars / 4),
     payloadChars,
     payloadTokens: Math.ceil(payloadChars / 4),
+    payloadLines: text ? text.split('\n').length : 0,
     missing: findMissingReferences(text, dir),
     security,
+    lint,
     linked,
     problems: validate(name.trim(), dirName, description.trim(), { unclosed }),
   };
@@ -512,7 +608,13 @@ function walk(dir, depth, ctx) {
 
   const file = findSkillFile(dir);
   if (file) {
-    ctx.skills.push(loadSkill(dir, file, { enableSecurity: ctx.enableSecurity }));
+    ctx.skills.push(
+      loadSkill(dir, file, {
+        enableSecurity: ctx.enableSecurity,
+        enableLint: ctx.enableLint,
+        maxLines: ctx.maxLines,
+      }),
+    );
     return;
   }
 
@@ -547,10 +649,14 @@ function safeReadlink(path) {
   }
 }
 
-function scanRoot({ label, rel, scope }, project, { enableSecurity = true } = {}) {
+function scanRoot(
+  { label, rel, scope },
+  project,
+  { enableSecurity = true, enableLint = true, maxLines = DEFAULT_MAX_LINES } = {},
+) {
   const abs = expand(rel, project);
   const exists = existsSync(abs);
-  const ctx = { seen: new Set(), skills: [], broken: [], enableSecurity };
+  const ctx = { seen: new Set(), skills: [], broken: [], enableSecurity, enableLint, maxLines };
   if (exists) walk(abs, 0, ctx);
   const realDirs = ctx.skills.filter((s) => !s.linked).length;
   return {
@@ -680,14 +786,17 @@ function buildCatalog(roots, harness = 'command-code') {
 // The catalog Command Code loads, deduped by precedence: project before user,
 // and `.commandcode/` before `.agents/` at the same level. `includeUser` is off
 // in tests so they never read the real home directory.
-export function cmdCatalog(project, { includeUser = true, includeProject = true, enableSecurity = false } = {}) {
+export function cmdCatalog(
+  project,
+  { includeUser = true, includeProject = true, enableSecurity = false, enableLint = false, maxLines = DEFAULT_MAX_LINES } = {},
+) {
   const table = CMD_ROOTS.filter(
     ([, rel]) => (includeUser || !rel.startsWith('~')) && (includeProject || rel.startsWith('~')),
   );
   const roots = uniqueRoots(
     table.map(([label, rel]) => ({ label, rel, scope: 'cmd' })),
     project,
-  ).map((root) => scanRoot(root, project, { enableSecurity }));
+  ).map((root) => scanRoot(root, project, { enableSecurity, enableLint, maxLines }));
   return buildCatalog(roots, 'command-code');
 }
 
@@ -746,7 +855,16 @@ function selectCatalog(harness, projectFirst, cmd) {
   return buildCatalog(projectFirst, 'all');
 }
 
-export function applyFixes({ invalid = [], broken = [] } = {}) {
+function isRuleIgnored(skillName, ruleId, options = {}) {
+  if ((options.ignore || []).includes(skillName)) return true;
+  if ((options.ignoreRules || []).includes(ruleId)) return true;
+  const perSkill = options.skillIgnoreRules || {};
+  if (Array.isArray(perSkill[skillName]) && perSkill[skillName].includes(ruleId)) return true;
+  if (Array.isArray(perSkill['*']) && perSkill['*'].includes(ruleId)) return true;
+  return false;
+}
+
+export function applyFixes({ invalid = [], broken = [], lint = [] } = {}) {
   const fixes = [];
   // 1. Rename mismatched skill directories if safe and target doesn't exist
   for (const s of invalid) {
@@ -774,12 +892,31 @@ export function applyFixes({ invalid = [], broken = [] } = {}) {
     } catch {}
   }
 
+  // 3. Make scripts with shebang (#!) executable
+  if (process.platform !== 'win32') {
+    const fixedFiles = new Set();
+    for (const f of lint) {
+      if (f.ignored || f.rule !== 'non-executable' || !f.file || fixedFiles.has(f.file)) continue;
+      fixedFiles.add(f.file);
+      try {
+        const mode = statSync(f.file).mode;
+        const nextMode = mode | ((mode & 0o444) >> 2);
+        if (nextMode !== mode) {
+          chmodSync(f.file, nextMode);
+          fixes.push({ type: 'chmod', path: f.file, relFile: f.relFile, name: f.name });
+        }
+      } catch {}
+    }
+  }
+
   return fixes;
 }
 
 export function audit(options = {}) {
   const project = options.project || process.cwd();
   const enableSecurity = options.security !== false;
+  const enableLint = options.lint !== false;
+  const maxLines = options.maxLines || DEFAULT_MAX_LINES;
   const roots = uniqueRoots(
     [
       ...(options.includeGlobal === false ? [] : GLOBAL_ROOTS.map(([label, rel]) => ({ label, rel, scope: 'global' }))),
@@ -788,7 +925,7 @@ export function audit(options = {}) {
     ],
     project,
   );
-  const scanned = roots.map((root) => scanRoot(root, project, { enableSecurity }));
+  const scanned = roots.map((root) => scanRoot(root, project, { enableSecurity, enableLint, maxLines }));
   const present = scanned.filter((root) => root.exists);
   const ignored = new Set(options.ignore || []);
   const duplicates = findDuplicates(present).map((d) =>
@@ -798,6 +935,7 @@ export function audit(options = {}) {
     includeUser: options.includeGlobal !== false,
     includeProject: options.includeProject !== false,
     enableSecurity: false,
+    enableLint: false,
   });
   const projectFirst = sortProjectFirst(scanned);
   const catalog = selectCatalog(options.harness, projectFirst, cmd);
@@ -841,14 +979,30 @@ export function audit(options = {}) {
         rule: f.rule,
         severity: f.severity,
         message: f.message,
-        ignored: ignored.has(s.name),
+        ignored: isRuleIgnored(s.name, f.rule, options),
+      })),
+    ),
+  );
+  const lint = present.flatMap((root) =>
+    root.skills.flatMap((s) =>
+      (s.lint || []).map((f) => ({
+        root: root.rel,
+        dir: s.dir,
+        name: s.name,
+        file: f.file,
+        relFile: f.relFile,
+        line: f.line,
+        rule: f.rule,
+        severity: f.severity,
+        message: f.message,
+        ignored: isRuleIgnored(s.name, f.rule, options),
       })),
     ),
   );
 
   let fixes = [];
   if (options.fix) {
-    fixes = applyFixes({ invalid: invalid.filter((s) => !s.ignored), broken });
+    fixes = applyFixes({ invalid: invalid.filter((s) => !s.ignored), broken, lint });
     if (fixes.length) {
       const rescanned = audit({ ...options, fix: false });
       return { ...rescanned, fixes };
@@ -857,7 +1011,12 @@ export function audit(options = {}) {
 
   let syncs = [];
   if (options.sync) {
-    syncs = applySync(duplicates, { prefer: options.prefer, dryRun: options.dryRun, project });
+    syncs = applySync(duplicates, {
+      prefer: options.prefer,
+      dryRun: options.dryRun,
+      safe: options.safe,
+      project,
+    });
     if (syncs.some((s) => s.action === 'linked') && !options.dryRun) {
       const rescanned = audit({ ...options, sync: false });
       return { ...rescanned, fixes, syncs };
@@ -885,6 +1044,7 @@ export function audit(options = {}) {
     broken,
     missing,
     security,
+    lint,
     budget,
     fixes,
     syncs,
@@ -892,12 +1052,16 @@ export function audit(options = {}) {
   };
 }
 
-export function applySync(duplicates, { prefer, dryRun = false, project = process.cwd() } = {}) {
+export function applySync(duplicates, { prefer, dryRun = false, safe = false, project = process.cwd() } = {}) {
   const syncs = [];
   const preferTarget = prefer ? safeRealpath(expand(prefer, project)) : null;
 
   for (const dup of duplicates) {
     if (dup.ignored || dup.status === 'linked') continue;
+    if (safe && dup.status === 'drift') {
+      syncs.push({ action: 'skipped_drift', name: dup.name, copies: dup.copies.length });
+      continue;
+    }
     const uniqueDirs = new Map();
     for (const c of dup.copies) {
       if (!uniqueDirs.has(c.real)) uniqueDirs.set(c.real, c);
@@ -1060,6 +1224,8 @@ export function inspectSkill(result, skillName) {
           problems: s.problems,
           missing: s.missing,
           security: s.security || [],
+          lint: s.lint || [],
+          payloadLines: s.payloadLines || 0,
           files,
         });
       }
@@ -1089,7 +1255,7 @@ export function inspectSkill(result, skillName) {
     lines.push(`  [${i + 1}] ${c.dir}${c.linked ? ` -> ${c.realDir} (symlink)` : ''}`);
     lines.push(`      harness: ${c.harness} | hash: ${c.hash.slice(0, 8)}${c.date ? ` (${c.date})` : ''}`);
     lines.push(
-      `      tokens: ~${c.tokens} meta (${c.chars} chars) | ~${c.payloadTokens} payload (${c.payloadChars} chars)`,
+      `      tokens: ~${c.tokens} meta (${c.chars} chars) | ~${c.payloadTokens} payload (${c.payloadChars} chars, ${c.payloadLines} lines)`,
     );
     const previewFiles = c.files.slice(0, 8).map((f) => `${f.path} (${f.bytes} B)`);
     const extraCount = c.files.length - previewFiles.length;
@@ -1103,9 +1269,420 @@ export function inspectSkill(result, skillName) {
         lines.push(`      security [${f.severity}/${f.rule}]: ${f.relFile}:${f.line} ${f.message}`);
       }
     }
+    if (c.lint.length) {
+      for (const f of c.lint) {
+        lines.push(`      lint [${f.rule}]: ${f.relFile}:${f.line} ${f.message}`);
+      }
+    }
   }
 
   return { found: true, name: skillName, status, copies, lines };
+}
+
+export function checkSkillDir(targetPath, options = {}) {
+  const project = options.project || process.cwd();
+  let dir = expand(targetPath, project);
+  if (!existsSync(dir)) {
+    return { found: false, dir, problemCount: 1, lines: [`path not found: ${dir}`] };
+  }
+  try {
+    if (statSync(dir).isFile()) dir = dirname(dir);
+  } catch {
+    return { found: false, dir, problemCount: 1, lines: [`cannot inspect path: ${dir}`] };
+  }
+  const file = findSkillFile(dir);
+  if (!file) {
+    return { found: false, dir, problemCount: 1, lines: [`no SKILL.md found in ${dir}`] };
+  }
+
+  const enableSecurity = options.security !== false;
+  const enableLint = options.lint !== false;
+  const maxLines = options.maxLines || DEFAULT_MAX_LINES;
+  let skill = loadSkill(dir, file, { enableSecurity, enableLint, maxLines });
+
+  const applyIgnore = (s) => {
+    const ignoredSkill = (options.ignore || []).includes(s.name);
+    const sec = (s.security || []).map((f) => ({ ...f, ignored: isRuleIgnored(s.name, f.rule, options) }));
+    const lnt = (s.lint || []).map((f) => ({ ...f, ignored: isRuleIgnored(s.name, f.rule, options) }));
+    return { ignoredSkill, sec, lnt };
+  };
+
+  let state = applyIgnore(skill);
+  let fixes = [];
+  if (options.fix) {
+    const invalidList = !state.ignoredSkill && skill.problems.length ? [{ dir: skill.dir, name: skill.name, problems: skill.problems }] : [];
+    fixes = applyFixes({ invalid: invalidList, broken: [], lint: state.lnt });
+    const renameFix = fixes.find((f) => f.type === 'rename');
+    if (renameFix) dir = renameFix.to;
+    if (fixes.length) {
+      skill = loadSkill(dir, file, { enableSecurity, enableLint, maxLines });
+      state = applyIgnore(skill);
+    }
+  }
+
+  const invalid = state.ignoredSkill ? [] : skill.problems;
+  const missing = state.ignoredSkill ? [] : skill.missing;
+  const activeSec = state.sec.filter((f) => !f.ignored);
+  const securityErrors = options.security === true ? activeSec : activeSec.filter((f) => f.severity === 'high');
+  const securityWarnings = options.security === true ? [] : activeSec.filter((f) => f.severity === 'warn');
+  const activeLint = state.lnt.filter((f) => !f.ignored);
+  const lintErrors = options.strict ? activeLint : [];
+  const lintWarnings = options.strict ? [] : activeLint;
+
+  let budget = null;
+  if (typeof options.budget === 'number' && !isNaN(options.budget)) {
+    budget = { limit: options.budget, tokens: skill.tokens, exceeded: skill.tokens > options.budget };
+  }
+
+  const problemCount =
+    invalid.length + missing.length + securityErrors.length + lintErrors.length + (budget?.exceeded ? 1 : 0);
+
+  const files = [...walkSkillFiles(dir).files.entries()].map(([path, buf]) => ({ path, bytes: buf.length }));
+  const lines = [`check: ${skill.name} (${dir})`];
+  if (skill.description) {
+    const oneLine = skill.description.replace(/\s+/g, ' ');
+    lines.push(`  description: ${oneLine.length > 120 ? `${oneLine.slice(0, 117)}...` : oneLine}`);
+  }
+  lines.push(
+    `  tokens: ~${skill.tokens} meta (${skill.chars} chars) | ~${skill.payloadTokens} payload (${skill.payloadChars} chars, ${skill.payloadLines} lines)`,
+  );
+  const previewFiles = files.slice(0, 8).map((f) => f.path);
+  const extraCount = files.length - previewFiles.length;
+  lines.push(
+    `  files (${files.length}): ${previewFiles.join(', ')}${extraCount > 0 ? `, ... (+${extraCount} more)` : ''}`,
+  );
+
+  if (fixes.length) {
+    lines.push(`  fixes applied: ${fixes.length}`);
+    for (const f of fixes) {
+      if (f.type === 'rename') lines.push(`    renamed directory ${f.from} -> ${f.name}`);
+      if (f.type === 'chmod') lines.push(`    chmod +x ${f.relFile}`);
+    }
+  }
+
+  if (invalid.length) lines.push(`  invalid: ${invalid.join('; ')}`);
+  for (const m of missing) lines.push(`  missing: "${m.ref}" (${m.type})`);
+  for (const f of securityErrors) lines.push(`  security [${f.severity}/${f.rule}]: ${f.relFile}:${f.line} ${f.message}`);
+  for (const f of lintErrors) lines.push(`  lint [${f.rule}]: ${f.relFile}:${f.line} ${f.message}`);
+  if (budget?.exceeded) lines.push(`  budget: ~${budget.tokens} meta tokens exceeds limit (${budget.limit})`);
+  for (const f of securityWarnings) lines.push(`  warning [security/${f.rule}]: ${f.relFile}:${f.line} ${f.message}`);
+  for (const f of lintWarnings) lines.push(`  warning [lint/${f.rule}]: ${f.relFile}:${f.line} ${f.message}`);
+
+  lines.push(problemCount === 0 ? 'check: clean (0 problems)' : `check: ${problemCount} problem(s)`);
+
+  return {
+    found: true,
+    dir,
+    name: skill.name,
+    tokens: skill.tokens,
+    payloadTokens: skill.payloadTokens,
+    payloadLines: skill.payloadLines,
+    files,
+    invalid,
+    missing,
+    securityErrors,
+    securityWarnings,
+    lintErrors,
+    lintWarnings,
+    budget,
+    fixes,
+    problemCount,
+    lines,
+  };
+}
+
+export function searchSkills(result, query = '', options = {}) {
+  const q = (query || '').trim().toLowerCase();
+  const byName = new Map();
+  for (const root of result.scanned) {
+    if (!root.exists) continue;
+    if (options.harness && options.harness !== 'all' && root.label !== options.harness) continue;
+    for (const s of root.skills) {
+      let entry = byName.get(s.name);
+      if (!entry) {
+        entry = {
+          name: s.name,
+          description: s.description || '',
+          tokens: s.tokens,
+          payloadTokens: s.payloadTokens,
+          harnesses: new Set(),
+          copies: [],
+          hasInvalid: false,
+          hasMissing: false,
+        };
+        byName.set(s.name, entry);
+      }
+      entry.harnesses.add(root.label);
+      entry.copies.push({ dir: s.dir, real: safeRealpath(s.dir), hash: s.hash, root: root.rel, harness: root.label });
+      if (s.problems.length) entry.hasInvalid = true;
+      if (s.missing.length) entry.hasMissing = true;
+      if (!entry.description && s.description) entry.description = s.description;
+    }
+  }
+
+  const items = [];
+  for (const entry of byName.values()) {
+    const status =
+      entry.copies.length === 1
+        ? 'single'
+        : new Set(entry.copies.map((c) => c.real)).size === 1
+          ? 'linked'
+          : new Set(entry.copies.map((c) => c.hash)).size === 1
+            ? 'identical'
+            : 'drift';
+    const harnesses = [...entry.harnesses].sort();
+    const haystack = `${entry.name}\n${entry.description}\n${harnesses.join(' ')}`.toLowerCase();
+    if (q && !haystack.includes(q)) continue;
+    items.push({
+      name: entry.name,
+      status,
+      copies: entry.copies.length,
+      harnesses,
+      tokens: entry.tokens,
+      payloadTokens: entry.payloadTokens,
+      description: entry.description,
+      hasInvalid: entry.hasInvalid,
+      hasMissing: entry.hasMissing,
+    });
+  }
+  items.sort((a, b) => a.name.localeCompare(b.name));
+
+  const lines = [q ? `skills matching "${query}": ${items.length}` : `installed skills: ${items.length}`];
+  if (items.length) {
+    const namePad = Math.max(...items.map((i) => i.name.length), 10);
+    for (const it of items) {
+      const flags = [it.status];
+      if (it.hasInvalid) flags.push('invalid');
+      if (it.hasMissing) flags.push('missing');
+      lines.push(
+        `  ${it.name.padEnd(namePad)}  [${flags.join(',')}]  ~${String(it.tokens).padStart(3)} meta  |  ${it.harnesses.join(', ')}`,
+      );
+    }
+  }
+  return { found: items.length > 0 || !q, query, count: items.length, items, lines };
+}
+
+export function buildMatrix(result) {
+  const presentRoots = result.scanned.filter((r) => r.exists && r.skills.length > 0);
+  const harnessCounts = new Map();
+  for (const root of presentRoots) {
+    harnessCounts.set(root.label, (harnessCounts.get(root.label) || 0) + root.skills.length);
+  }
+  const harnesses = [...harnessCounts.keys()].sort(
+    (a, b) => (harnessCounts.get(b) || 0) - (harnessCounts.get(a) || 0) || a.localeCompare(b),
+  );
+
+  const bySkill = new Map();
+  for (const root of presentRoots) {
+    for (const s of root.skills) {
+      let rec = bySkill.get(s.name);
+      if (!rec) {
+        rec = { name: s.name, byHarness: new Map(), copies: [] };
+        bySkill.set(s.name, rec);
+      }
+      rec.copies.push({ harness: root.label, skill: s, real: safeRealpath(s.dir) });
+      const list = rec.byHarness.get(root.label) || [];
+      list.push(s);
+      rec.byHarness.set(root.label, list);
+    }
+  }
+
+  const rows = [];
+  for (const [name, rec] of [...bySkill.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    const groups = groupByHash(rec.copies.map((c) => ({ hash: c.skill.hash, root: c.harness, mtimeMs: c.skill.mtimeMs })));
+    const newestHash = groups[0]?.hash;
+    const isLinked = rec.copies.length > 1 && new Set(rec.copies.map((c) => c.real)).size === 1;
+    const isIdentical = rec.copies.length > 1 && new Set(rec.copies.map((c) => c.skill.hash)).size === 1;
+    const cells = {};
+    for (const h of harnesses) {
+      const list = rec.byHarness.get(h);
+      if (!list || !list.length) {
+        cells[h] = '-';
+        continue;
+      }
+      const hasIssue = list.some((s) => s.problems.length || s.missing.length);
+      if (hasIssue) cells[h] = '!';
+      else if (rec.copies.length === 1) cells[h] = 'ok';
+      else if (isLinked) cells[h] = 'L';
+      else if (isIdentical) cells[h] = '=';
+      else if (list.some((s) => s.hash === newestHash)) cells[h] = '*';
+      else cells[h] = '~';
+    }
+    rows.push({ name, cells });
+  }
+
+  const lines = [`skills matrix (${rows.length} skills x ${harnesses.length} harnesses)`];
+  if (rows.length && harnesses.length) {
+    const namePad = Math.max(...rows.map((r) => r.name.length), 10);
+    const colWidths = harnesses.map((h) => Math.max(h.length, 3));
+    const header = `  ${'skill'.padEnd(namePad)}  ${harnesses.map((h, i) => h.padEnd(colWidths[i])).join('  ')}`;
+    lines.push(header);
+    for (const r of rows) {
+      const cols = harnesses.map((h, i) => r.cells[h].padEnd(colWidths[i]));
+      lines.push(`  ${r.name.padEnd(namePad)}  ${cols.join('  ')}`);
+    }
+    lines.push('');
+    lines.push('legend: ok single copy | L linked | = identical | * newest drift | ~ stale drift | ! invalid/missing | - absent');
+  }
+
+  return { harnesses, rows, lines };
+}
+
+function resolveTargetRoot(target, { includeGlobal = true, project = process.cwd() } = {}) {
+  const table = includeGlobal === false ? PROJECT_ROOTS : [...GLOBAL_ROOTS, ...PROJECT_ROOTS];
+  const matched = table.find(([label]) => label === target);
+  if (matched) return expand(matched[1], project);
+  return expand(target, project);
+}
+
+export function linkSkill(result, skillName, { to, prefer, dryRun = false, force = false, includeGlobal = true, project = process.cwd() } = {}) {
+  if (!to) return { ok: false, error: 'missing --to <harness|dir> target for link' };
+  const copies = [];
+  for (const root of result.scanned) {
+    if (!root.exists) continue;
+    for (const s of root.skills) {
+      if (s.name === skillName || s.declaredName === skillName || basename(s.dir) === skillName) {
+        copies.push({ root: root.rel, label: root.label, dir: s.dir, real: safeRealpath(s.dir), mtimeMs: s.mtimeMs || 0, name: s.name });
+      }
+    }
+  }
+  if (!copies.length) return { ok: false, error: `skill "${skillName}" not found` };
+
+  let source = null;
+  if (prefer) {
+    const preferTarget = safeRealpath(expand(prefer, project));
+    source = copies.find(
+      (c) => c.root === prefer || c.label === prefer || safeRealpath(expand(c.root, project)) === preferTarget,
+    );
+    if (!source) return { ok: false, error: `skill "${skillName}" not found in preferred root "${prefer}"` };
+  } else {
+    copies.sort((a, b) => (b.mtimeMs || 0) - (a.mtimeMs || 0));
+    source = copies[0];
+  }
+
+  const targetRoot = resolveTargetRoot(to, { includeGlobal, project });
+  const targetDir = join(targetRoot, source.name);
+  if (safeRealpath(targetDir) === source.real) {
+    return {
+      ok: true,
+      action: 'already_linked',
+      name: source.name,
+      from: targetDir,
+      to: source.real,
+      lines: [`${source.name}: already linked (${targetDir} -> ${source.real})`],
+    };
+  }
+
+  let targetExists = false;
+  try {
+    lstatSync(targetDir);
+    targetExists = true;
+  } catch {}
+
+  if (targetExists && !force) {
+    return {
+      ok: false,
+      error: `target already exists at ${targetDir} (pass --force to replace)`,
+    };
+  }
+
+  if (dryRun) {
+    return {
+      ok: true,
+      action: 'would_link',
+      name: source.name,
+      from: targetDir,
+      to: source.real,
+      lines: [`would link ${source.name}: ${targetDir} -> ${source.real}`],
+    };
+  }
+
+  mkdirSync(targetRoot, { recursive: true });
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  if (targetExists) {
+    const backupDir = `${targetDir}.sync-bak-${process.pid}-${Date.now()}`;
+    let renamed = false;
+    try {
+      renameSync(targetDir, backupDir);
+      renamed = true;
+      symlinkSync(source.real, targetDir, linkType);
+      rmSync(backupDir, { recursive: true, force: true });
+    } catch (err) {
+      if (renamed && !existsSync(targetDir) && existsSync(backupDir)) {
+        try {
+          renameSync(backupDir, targetDir);
+        } catch {}
+      }
+      return { ok: false, error: err.message };
+    }
+  } else {
+    symlinkSync(source.real, targetDir, linkType);
+  }
+
+  return {
+    ok: true,
+    action: 'linked',
+    name: source.name,
+    from: targetDir,
+    to: source.real,
+    lines: [`linked ${source.name}: ${targetDir} -> ${source.real}`],
+  };
+}
+
+export function initTarget({ name, config = false, force = false, project = process.cwd() } = {}) {
+  if (config) {
+    const cfgPath = join(project, '.skills-doctor.json');
+    if (existsSync(cfgPath) && !force) {
+      return { ok: false, error: `${cfgPath} already exists (pass --force to overwrite)` };
+    }
+    const starter = {
+      harness: 'all',
+      budget: 4000,
+      window: 200000,
+      security: true,
+      ignore: [],
+      ignoreRules: {},
+    };
+    writeFileSync(cfgPath, `${JSON.stringify(starter, null, 2)}\n`);
+    return { ok: true, path: cfgPath, lines: [`created ${cfgPath}`] };
+  }
+
+  const rawName = name || basename(resolve(project)).toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').replace(/--+/g, '-') || 'my-skill';
+  const problems = validate(rawName, rawName, 'Starter skill description');
+  if (problems.length) {
+    return { ok: false, error: `invalid skill name "${rawName}": ${problems.join('; ')}` };
+  }
+
+  const skillDir = join(project, rawName);
+  const skillFile = join(skillDir, 'SKILL.md');
+  if (existsSync(skillFile) && !force) {
+    return { ok: false, error: `${skillFile} already exists (pass --force to overwrite)` };
+  }
+
+  mkdirSync(skillDir, { recursive: true });
+  const content = [
+    '---',
+    `name: ${rawName}`,
+    `description: Describe what ${rawName} does and when the agent should trigger it.`,
+    '---',
+    '',
+    `# ${rawName}`,
+    '',
+    '## When to use',
+    '',
+    '- Add clear trigger conditions here.',
+    '',
+    '## Instructions',
+    '',
+    '1. Step-by-step workflow.',
+    '',
+    '## Verification',
+    '',
+    '- How to verify the result.',
+    '',
+  ].join('\n');
+  writeFileSync(skillFile, content);
+  return { ok: true, name: rawName, path: skillFile, lines: [`created ${skillFile}`] };
 }
 
 // ------------------------------------------------------------------- report
@@ -1152,14 +1729,27 @@ function classifySecurity(result) {
   };
 }
 
+function classifyLint(result) {
+  if (result.options?.lint === false) {
+    return { lintErrors: [], lintWarnings: [] };
+  }
+  const active = (result.lint || []).filter((l) => !l.ignored);
+  if (result.options?.strict === true) {
+    return { lintErrors: active, lintWarnings: [] };
+  }
+  return { lintErrors: [], lintWarnings: active };
+}
+
 function summarizeIssues(result) {
   const invalid = result.invalid.filter((s) => !s.ignored);
   const missing = (result.missing || []).filter((m) => !m.ignored);
   const drift = result.duplicates.filter((d) => d.status === 'drift' && !d.ignored);
   const { securityErrors, securityWarnings } = classifySecurity(result);
-  let count = invalid.length + result.broken.length + missing.length + drift.length + securityErrors.length;
+  const { lintErrors, lintWarnings } = classifyLint(result);
+  let count =
+    invalid.length + result.broken.length + missing.length + drift.length + securityErrors.length + lintErrors.length;
   if (result.budget?.exceeded) count++;
-  return { invalid, missing, drift, securityErrors, securityWarnings, count };
+  return { invalid, missing, drift, securityErrors, securityWarnings, lintErrors, lintWarnings, count };
 }
 
 function toRepoRelPath(absPath, project) {
@@ -1188,7 +1778,7 @@ function ghCommand(level, props, message) {
 
 export function formatGitHubAnnotations(result) {
   const project = result.project || process.cwd();
-  const { invalid, missing, drift, securityErrors, securityWarnings } = summarizeIssues(result);
+  const { invalid, missing, drift, securityErrors, securityWarnings, lintErrors, lintWarnings } = summarizeIssues(result);
   const annotations = [];
 
   for (const s of invalid) {
@@ -1245,6 +1835,32 @@ export function formatGitHubAnnotations(result) {
       ),
     );
   }
+  for (const f of lintErrors) {
+    annotations.push(
+      ghCommand(
+        'error',
+        {
+          file: toRepoRelPath(f.file, project),
+          line: f.line,
+          title: `Skill lint [${f.rule}] (${f.name})`,
+        },
+        f.message,
+      ),
+    );
+  }
+  for (const f of lintWarnings) {
+    annotations.push(
+      ghCommand(
+        'warning',
+        {
+          file: toRepoRelPath(f.file, project),
+          line: f.line,
+          title: `Skill lint [${f.rule}] (${f.name})`,
+        },
+        f.message,
+      ),
+    );
+  }
   for (const d of drift) {
     const targetPath = d.copies[0]?.path || join(d.copies[0]?.dir || '', 'SKILL.md');
     annotations.push(
@@ -1278,12 +1894,16 @@ export function formatGitHubSummary(result, problemCount, warningCount) {
       ? `exceeded (${result.budget.tokens} / ${result.budget.limit})`
       : `within limit (${result.budget.tokens} / ${result.budget.limit})`;
 
+  const { invalid, missing, drift, securityErrors, securityWarnings, lintErrors, lintWarnings } = summarizeIssues(result);
+  const totalWarnings = warningCount ?? securityWarnings.length;
+  const lintWarningCount = lintWarnings.length;
+
   const lines = [
     '## agent-skills-doctor',
     '',
     problemCount === 0
-      ? `Status: **Clean** (0 problems${warningCount ? `, ${warningCount} warning(s)` : ''})`
-      : `Status: **Failed** (${problemCount} problem(s)${warningCount ? `, ${warningCount} warning(s)` : ''})`,
+      ? `Status: **Clean** (0 problems${totalWarnings || lintWarningCount ? `, ${totalWarnings + lintWarningCount} warning(s)` : ''})`
+      : `Status: **Failed** (${problemCount} problem(s)${totalWarnings || lintWarningCount ? `, ${totalWarnings + lintWarningCount} warning(s)` : ''})`,
     '',
     '| Metric | Value |',
     '|---|---|',
@@ -1293,10 +1913,10 @@ export function formatGitHubSummary(result, problemCount, warningCount) {
     `| Full Payload Tokens | ~${catalog.payloadTokens} |`,
     `| Budget | ${budgetText} |`,
     `| Problems | ${problemCount} |`,
-    `| Security Warnings | ${warningCount} |`,
+    `| Security Warnings | ${totalWarnings} |`,
+    `| Lint Warnings | ${lintWarningCount} |`,
   ];
 
-  const { invalid, missing, drift, securityErrors, securityWarnings } = summarizeIssues(result);
   const project = result.project || process.cwd();
   const items = [];
   for (const s of invalid) items.push(`- **invalid** \`${s.name}\` (${toRepoRelPath(s.dir, project)}): ${s.problems.join('; ')}`);
@@ -1304,6 +1924,8 @@ export function formatGitHubSummary(result, problemCount, warningCount) {
   for (const m of missing) items.push(`- **missing** \`${m.name}\` (${toRepoRelPath(m.dir, project)}): \`${m.ref}\``);
   for (const f of securityErrors) items.push(`- **security [${f.rule}]** \`${toRepoRelPath(f.file, project)}:${f.line}\`: ${f.message}`);
   for (const f of securityWarnings) items.push(`- **warning [${f.rule}]** \`${toRepoRelPath(f.file, project)}:${f.line}\`: ${f.message}`);
+  for (const f of lintErrors) items.push(`- **lint [${f.rule}]** \`${toRepoRelPath(f.file, project)}:${f.line}\`: ${f.message}`);
+  for (const f of lintWarnings) items.push(`- **lint warning [${f.rule}]** \`${toRepoRelPath(f.file, project)}:${f.line}\`: ${f.message}`);
   for (const d of drift) items.push(`- **drift** \`${d.name}\` (${d.copies.length} copies diverged)`);
   if (result.budget?.exceeded) items.push(`- **budget** ~${result.budget.tokens} tokens exceeds limit ${result.budget.limit}`);
 
@@ -1316,11 +1938,106 @@ export function formatGitHubSummary(result, problemCount, warningCount) {
   return lines.join('\n');
 }
 
+export function formatSarif(result) {
+  const project = result.project || process.cwd();
+  const { invalid, missing, drift, securityErrors, securityWarnings, lintErrors, lintWarnings } = summarizeIssues(result);
+  const rules = new Map();
+  const results = [];
+
+  const ensureRule = (id, shortDescription, defaultLevel = 'error') => {
+    if (!rules.has(id)) {
+      rules.set(id, {
+        id,
+        shortDescription: { text: shortDescription },
+        defaultConfiguration: { level: defaultLevel },
+      });
+    }
+  };
+
+  const addResult = (ruleId, level, text, absPath, line = 1) => {
+    const loc = absPath
+      ? [
+          {
+            physicalLocation: {
+              artifactLocation: { uri: toRepoRelPath(absPath, project) },
+              region: { startLine: Math.max(1, line || 1) },
+            },
+          },
+        ]
+      : undefined;
+    const entry = { ruleId, level, message: { text } };
+    if (loc) entry.locations = loc;
+    results.push(entry);
+  };
+
+  for (const s of invalid) {
+    ensureRule('invalid-skill', 'Invalid skill frontmatter or directory name', 'error');
+    addResult('invalid-skill', 'error', `${s.name}: ${s.problems.join('; ')}`, s.path || join(s.dir, 'SKILL.md'), 1);
+  }
+  for (const b of result.broken) {
+    ensureRule('broken-symlink', 'Dangling skill symlink', 'error');
+    addResult('broken-symlink', 'error', `Dangling symlink pointing to ${b.target}`, b.path, 1);
+  }
+  for (const m of missing) {
+    ensureRule('missing-asset', 'Referenced companion asset or script not found', 'error');
+    addResult('missing-asset', 'error', `References "${m.ref}" (${m.type})`, m.path || join(m.dir, 'SKILL.md'), 1);
+  }
+  for (const f of securityErrors) {
+    ensureRule(`security/${f.rule}`, f.message, 'error');
+    addResult(`security/${f.rule}`, 'error', `${f.name}: ${f.message}`, f.file, f.line);
+  }
+  for (const f of securityWarnings) {
+    ensureRule(`security/${f.rule}`, f.message, 'warning');
+    addResult(`security/${f.rule}`, 'warning', `${f.name}: ${f.message}`, f.file, f.line);
+  }
+  for (const f of lintErrors) {
+    ensureRule(`lint/${f.rule}`, f.message, 'error');
+    addResult(`lint/${f.rule}`, 'error', `${f.name}: ${f.message}`, f.file, f.line);
+  }
+  for (const f of lintWarnings) {
+    ensureRule(`lint/${f.rule}`, f.message, 'warning');
+    addResult(`lint/${f.rule}`, 'warning', `${f.name}: ${f.message}`, f.file, f.line);
+  }
+  for (const d of drift) {
+    ensureRule('skill-drift', 'Skill has copies with diverged content across roots', 'error');
+    const targetPath = d.copies[0]?.path || join(d.copies[0]?.dir || '', 'SKILL.md');
+    addResult('skill-drift', 'error', `Skill "${d.name}" has ${d.copies.length} diverged copies`, targetPath, 1);
+  }
+  if (result.budget?.exceeded) {
+    ensureRule('token-budget', 'Skill catalog metadata exceeds configured token budget', 'error');
+    addResult(
+      'token-budget',
+      'error',
+      `Metadata token cost (~${result.budget.tokens}) exceeds limit (${result.budget.limit})`,
+      null,
+      1,
+    );
+  }
+
+  return {
+    $schema: 'https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json',
+    version: '2.1.0',
+    runs: [
+      {
+        tool: {
+          driver: {
+            name: 'agent-skills-doctor',
+            version: getVersion(),
+            rules: [...rules.values()],
+          },
+        },
+        results,
+      },
+    ],
+  };
+}
+
 function report(result) {
   const lines = [];
   const scanned = result.scanned.filter((r) => r.exists);
   const absent = result.scanned.length - scanned.length;
-  const { invalid, missing, drift, securityErrors, securityWarnings, count } = summarizeIssues(result);
+  const { invalid, missing, drift, securityErrors, securityWarnings, lintErrors, lintWarnings, count } =
+    summarizeIssues(result);
   const identical = result.duplicates.filter((d) => d.status === 'identical');
   const linked = result.duplicates.filter((d) => d.status === 'linked');
 
@@ -1402,6 +2119,7 @@ function report(result) {
     for (const f of result.fixes) {
       if (f.type === 'rename') lines.push(`  renamed directory ${f.from} -> ${f.name}`);
       if (f.type === 'remove_broken') lines.push(`  removed broken symlink ${f.path}`);
+      if (f.type === 'chmod') lines.push(`  chmod +x ${f.path}`);
     }
   }
 
@@ -1411,6 +2129,7 @@ function report(result) {
     lines.push(`${label}: ${result.syncs.length}`);
     for (const s of result.syncs) {
       if (s.action === 'error') lines.push(`  error ${s.name}: ${s.from} -> ${s.to} (${s.error})`);
+      else if (s.action === 'skipped_drift') lines.push(`  skipped ${s.name}: ${s.copies} drifted copies (pass without --safe to overwrite)`);
       else lines.push(`  ${s.name}: ${s.from} -> ${s.to}`);
     }
   }
@@ -1434,6 +2153,12 @@ function report(result) {
   if (securityErrors.length) {
     issues.push(`security: ${securityErrors.length} security risk(s) detected`);
     for (const f of securityErrors) {
+      issues.push(`    ${f.file}:${f.line} [${f.rule}]: ${f.message}`);
+    }
+  }
+  if (lintErrors.length) {
+    issues.push(`lint: ${lintErrors.length} quality lint issue(s)`);
+    for (const f of lintErrors) {
       issues.push(`    ${f.file}:${f.line} [${f.rule}]: ${f.message}`);
     }
   }
@@ -1474,6 +2199,18 @@ function report(result) {
     }
   }
 
+  if (lintWarnings.length) {
+    lines.push('');
+    lines.push(`lint warnings: ${lintWarnings.length} quality warning(s) (pass --strict to fail on warnings)`);
+    const preview = lintWarnings.slice(0, 15);
+    for (const f of preview) {
+      lines.push(`  ${f.file}:${f.line} [${f.rule}]: ${f.message}`);
+    }
+    if (lintWarnings.length > preview.length) {
+      lines.push(`  ... (+${lintWarnings.length - preview.length} more; run with --json or inspect <skill> to view all)`);
+    }
+  }
+
   lines.push('');
   lines.push(`info: ${identical.length} skill(s) identical across roots, ${linked.length} reached through a symlink`);
   if (linked.length) lines.push(`  linked: ${linked.map((d) => d.name).join(', ')}`);
@@ -1486,32 +2223,46 @@ function report(result) {
 function help() {
   return [
     'usage: skills-doctor [options]',
-    '       skills-doctor diff <skill> [options]',
+    '       skills-doctor check [path] [options]',
     '       skills-doctor inspect <skill> [options]',
+    '       skills-doctor diff <skill> [options]',
+    '       skills-doctor search [query] [options]',
+    '       skills-doctor list [query] [options]',
+    '       skills-doctor matrix [options]',
+    '       skills-doctor link <skill> --to <harness|dir> [options]',
+    '       skills-doctor init [name] [options]',
     '',
     'Health check, linter, and token auditor for agent skills across every harness root.',
     '',
     'Options:',
-    '  --fix             automatically repair safe issues (rename mismatched folders, remove broken links)',
-    '  --sync            replace duplicate/stale skill copies with symlinks to the newest or --prefer root',
-    '  --prefer <root>   preferred source root for --sync (e.g. ~/.agents/skills or agents)',
-    '  --dry-run         preview --sync changes without modifying files',
-    '  --harness <name>  audit catalog/budget for a specific harness (e.g. claude-code, cursor, all)',
-    '  --budget <n>      fail with exit code 1 if metadata exceeds token limit',
-    '  --window <n>      context window size for percentage display (default: 200000)',
-    '  --top <n>         display top N skills by token cost',
-    '  --by <metric>     metric to sort top skills by: catalog (default) or payload',
-    '  --security        fail on security warnings (e.g. curl | sh) in addition to high-severity risks',
-    '  --no-security     skip security scan of skill files and scripts',
-    '  --format <fmt>    output format: text (default), json, or github (annotations + step summary)',
-    '  --json            machine-readable output (alias for --format json)',
-    '  --project <dir>   directory to resolve project roots against (default: cwd)',
-    '  --no-global       skip user-level global roots',
-    '  --no-project      skip project-level roots',
-    '  --root <dir>      extra root to scan (repeatable)',
-    '  --ignore <name>   ignore drift/missing/invalid/security issues for a skill (repeatable)',
-    '  -v, --version     show version number',
-    '  -h, --help        show this help text',
+    '  --fix                   repair safe issues (rename folders, remove broken links, chmod +x scripts)',
+    '  --sync                  replace duplicate/stale skill copies with symlinks to newest or --prefer root',
+    '  --safe                  with --sync, only link identical copies (skip drifted copies)',
+    '  --prefer <root>         preferred source root for --sync or link (e.g. ~/.agents/skills or agents)',
+    '  --to <harness|dir>      target harness or directory for link subcommand',
+    '  --force                 overwrite existing target in link or init',
+    '  --dry-run               preview --sync or link changes without modifying files',
+    '  --harness <name>        audit catalog/budget for a specific harness (e.g. claude-code, cursor, all)',
+    '  --budget <n>            fail with exit code 1 if metadata exceeds token limit',
+    '  --window <n>            context window size for percentage display (default: 200000)',
+    '  --top <n>               display top N skills by token cost',
+    '  --by <metric>           metric to sort top skills by: catalog (default) or payload',
+    '  --max-lines <n>         line limit before bloat lint warning (default: 500)',
+    '  --strict                fail with exit code 1 on quality lint warnings (bloat, orphan, non-executable)',
+    '  --no-lint               skip quality lint checks',
+    '  --security              fail on security warnings (e.g. curl | sh) in addition to high-severity risks',
+    '  --no-security           skip security scan of skill files and scripts',
+    '  --format <fmt>          output format: text (default), json, github, or sarif',
+    '  --json                  machine-readable output (alias for --format json)',
+    '  --project <dir>         directory to resolve project roots against (default: cwd)',
+    '  --no-global             skip user-level global roots',
+    '  --no-project            skip project-level roots',
+    '  --root <dir>            extra root to scan (repeatable)',
+    '  --ignore <name>         ignore all issues for a skill (repeatable)',
+    '  --ignore-rule <rule>    ignore a specific security or lint rule globally (repeatable)',
+    '  --config                with init, generate a starter .skills-doctor.json file',
+    '  -v, --version           show version number',
+    '  -h, --help              show this help text',
     '',
     'Config:',
     '  Reads optional .skills-doctor.json from the project directory (CLI flags override).',
@@ -1539,6 +2290,17 @@ export function loadConfig(project) {
     }
     cfg.ignore = raw.ignore;
   }
+  if (raw.ignoreRules !== undefined) {
+    if (!raw.ignoreRules || typeof raw.ignoreRules !== 'object' || Array.isArray(raw.ignoreRules)) {
+      return { error: 'invalid .skills-doctor.json: "ignoreRules" must be an object mapping skill names to rule arrays' };
+    }
+    for (const [k, v] of Object.entries(raw.ignoreRules)) {
+      if (!Array.isArray(v) || v.some((r) => typeof r !== 'string')) {
+        return { error: `invalid .skills-doctor.json: "ignoreRules.${k}" must be an array of strings` };
+      }
+    }
+    cfg.skillIgnoreRules = raw.ignoreRules;
+  }
   if (raw.roots !== undefined) {
     if (!Array.isArray(raw.roots) || raw.roots.some((v) => typeof v !== 'string')) {
       return { error: 'invalid .skills-doctor.json: "roots" must be an array of strings' };
@@ -1562,6 +2324,12 @@ export function loadConfig(project) {
       return { error: 'invalid .skills-doctor.json: "top" must be a positive integer' };
     }
     cfg.top = raw.top;
+  }
+  if (raw.maxLines !== undefined) {
+    if (!Number.isInteger(raw.maxLines) || raw.maxLines < 1) {
+      return { error: 'invalid .skills-doctor.json: "maxLines" must be a positive integer' };
+    }
+    cfg.maxLines = raw.maxLines;
   }
   if (raw.by !== undefined) {
     if (raw.by !== 'catalog' && raw.by !== 'payload') {
@@ -1593,9 +2361,27 @@ export function loadConfig(project) {
     }
     cfg.security = raw.security;
   }
+  if (raw.lint !== undefined) {
+    if (typeof raw.lint !== 'boolean') {
+      return { error: 'invalid .skills-doctor.json: "lint" must be a boolean' };
+    }
+    cfg.lint = raw.lint;
+  }
+  if (raw.strict !== undefined) {
+    if (typeof raw.strict !== 'boolean') {
+      return { error: 'invalid .skills-doctor.json: "strict" must be a boolean' };
+    }
+    cfg.strict = raw.strict;
+  }
+  if (raw.safe !== undefined) {
+    if (typeof raw.safe !== 'boolean') {
+      return { error: 'invalid .skills-doctor.json: "safe" must be a boolean' };
+    }
+    cfg.safe = raw.safe;
+  }
   if (raw.format !== undefined) {
-    if (raw.format !== 'text' && raw.format !== 'json' && raw.format !== 'github') {
-      return { error: 'invalid .skills-doctor.json: "format" must be "text", "json", or "github"' };
+    if (raw.format !== 'text' && raw.format !== 'json' && raw.format !== 'github' && raw.format !== 'sarif') {
+      return { error: 'invalid .skills-doctor.json: "format" must be "text", "json", "github", or "sarif"' };
     }
     cfg.format = raw.format;
   }
@@ -1603,7 +2389,7 @@ export function loadConfig(project) {
 }
 
 function parseArgs(argv) {
-  const options = { extraRoots: [], ignore: [] };
+  const options = { extraRoots: [], ignore: [], ignoreRules: [] };
   const nextVal = (i, flag) => {
     const val = argv[i + 1];
     if (val === undefined || val === '' || val.startsWith('-')) {
@@ -1623,20 +2409,56 @@ function parseArgs(argv) {
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if ((arg === 'diff' || arg === 'inspect') && !options.command) {
+    if ((arg === 'diff' || arg === 'inspect' || arg === 'link') && !options.command) {
       const target = argv[++i];
       if (!target || target.startsWith('-')) return { error: `missing skill name for ${arg}` };
       options.command = arg;
       options.targetSkill = target;
     }
+    else if (arg === 'check' && !options.command) {
+      options.command = 'check';
+      const next = argv[i + 1];
+      if (next && !next.startsWith('-')) {
+        options.targetPath = next;
+        i++;
+      } else {
+        options.targetPath = '.';
+      }
+    }
+    else if ((arg === 'search' || arg === 'list') && !options.command) {
+      options.command = 'search';
+      const next = argv[i + 1];
+      if (next && !next.startsWith('-')) {
+        options.query = next;
+        i++;
+      } else {
+        options.query = '';
+      }
+    }
+    else if (arg === 'matrix' && !options.command) {
+      options.command = 'matrix';
+    }
+    else if (arg === 'init' && !options.command) {
+      options.command = 'init';
+      const next = argv[i + 1];
+      if (next && !next.startsWith('-')) {
+        options.initName = next;
+        i++;
+      }
+    }
     else if (arg === '--json') options.json = true;
     else if (arg === '--security') options.security = true;
     else if (arg === '--no-security') options.security = false;
+    else if (arg === '--strict') options.strict = true;
+    else if (arg === '--no-lint') options.lint = false;
+    else if (arg === '--safe') options.safe = true;
+    else if (arg === '--force') options.force = true;
+    else if (arg === '--config') options.initConfig = true;
     else if (arg === '--format') {
       const res = nextVal(i, '--format');
       if (res.error) return res;
-      if (res.val !== 'text' && res.val !== 'json' && res.val !== 'github') {
-        return { error: `invalid --format value: ${res.val} (expected "text", "json", or "github")` };
+      if (res.val !== 'text' && res.val !== 'json' && res.val !== 'github' && res.val !== 'sarif') {
+        return { error: `invalid --format value: ${res.val} (expected "text", "json", "github", or "sarif")` };
       }
       options.format = res.val;
       i++;
@@ -1648,6 +2470,12 @@ function parseArgs(argv) {
       const res = nextVal(i, '--prefer');
       if (res.error) return res;
       options.prefer = res.val;
+      i++;
+    }
+    else if (arg === '--to') {
+      const res = nextVal(i, '--to');
+      if (res.error) return res;
+      options.to = res.val;
       i++;
     }
     else if (arg === '--harness') {
@@ -1685,6 +2513,12 @@ function parseArgs(argv) {
       options.top = res.val;
       i++;
     }
+    else if (arg === '--max-lines') {
+      const res = nextInt(i, '--max-lines', 1);
+      if (res.error) return res;
+      options.maxLines = res.val;
+      i++;
+    }
     else if (arg === '--by') {
       const res = nextVal(i, '--by');
       if (res.error) return res;
@@ -1706,12 +2540,21 @@ function parseArgs(argv) {
       options.ignore.push(res.val);
       i++;
     }
+    else if (arg === '--ignore-rule') {
+      const res = nextVal(i, '--ignore-rule');
+      if (res.error) return res;
+      options.ignoreRules.push(res.val);
+      i++;
+    }
     else if (arg === '--version' || arg === '-v') options.version = true;
     else if (arg === '--help' || arg === '-h') options.help = true;
     else return { error: `unknown argument: ${arg}` };
   }
   if (options.json && options.format && options.format !== 'json') {
     return { error: `cannot combine --json with --format ${options.format}` };
+  }
+  if (options.command === 'link' && !options.to) {
+    return { error: 'missing --to <harness|dir> for link' };
   }
   return options;
 }
@@ -1721,13 +2564,19 @@ function mergeOptions(config, cli) {
   return {
     ...cli,
     ignore: [...new Set([...(config.ignore || []), ...cli.ignore])],
+    ignoreRules: [...new Set(cli.ignoreRules || [])],
+    skillIgnoreRules: config.skillIgnoreRules || {},
     extraRoots: [...new Set([...(config.roots || []), ...cli.extraRoots])],
     budget: cli.budget ?? config.budget,
     window: cli.window ?? config.window,
     top: cli.top ?? config.top,
+    maxLines: cli.maxLines ?? config.maxLines,
     by: cli.by ?? config.by,
     harness: cli.harness ?? config.harness,
     security: cli.security !== undefined ? cli.security : config.security,
+    lint: cli.lint !== undefined ? cli.lint : config.lint,
+    strict: cli.strict !== undefined ? cli.strict : config.strict,
+    safe: cli.safe !== undefined ? cli.safe : config.safe,
     format,
     json: cli.json || format === 'json',
     includeGlobal: cli.includeGlobal !== undefined ? cli.includeGlobal : config.noGlobal ? false : undefined,
@@ -1735,7 +2584,7 @@ function mergeOptions(config, cli) {
   };
 }
 
-function writeGitHubFiles(result, problemCount, warningCount) {
+function writeGitHubFiles(result, problemCount, warningCount, lintWarningCount = 0) {
   const catalog = result.catalog || result.cmd;
   if (process.env.GITHUB_STEP_SUMMARY) {
     try {
@@ -1749,6 +2598,7 @@ function writeGitHubFiles(result, problemCount, warningCount) {
       `metadata-tokens=${catalog.tokens}`,
       `payload-tokens=${catalog.payloadTokens}`,
       `security-warnings=${warningCount}`,
+      `lint-warnings=${lintWarningCount}`,
     ].join('\n');
     try {
       appendFileSync(process.env.GITHUB_OUTPUT, `${outLines}\n`);
@@ -1779,6 +2629,25 @@ function main(argv) {
   }
   const options = mergeOptions(config, cliOptions);
 
+  if (options.command === 'init') {
+    const out = initTarget({
+      name: options.initName,
+      config: Boolean(options.initConfig),
+      force: Boolean(options.force),
+      project: options.project || process.cwd(),
+    });
+    if (options.json) console.log(JSON.stringify(out, null, 2));
+    else console.log(out.ok ? out.lines.join('\n') : out.error);
+    return out.ok ? 0 : 1;
+  }
+
+  if (options.command === 'check') {
+    const out = checkSkillDir(options.targetPath || '.', options);
+    if (options.json) console.log(JSON.stringify(out, null, 2));
+    else console.log(out.lines.join('\n'));
+    return out.found && out.problemCount === 0 ? 0 : 1;
+  }
+
   const result = audit(options);
   if (options.command === 'diff' || options.command === 'inspect') {
     const out =
@@ -1790,16 +2659,47 @@ function main(argv) {
     return out.found ? 0 : 1;
   }
 
-  const { count, securityWarnings } = summarizeIssues(result);
+  if (options.command === 'search') {
+    const out = searchSkills(result, options.query, options);
+    if (options.json) console.log(JSON.stringify(out, null, 2));
+    else console.log(out.lines.join('\n'));
+    return out.found ? 0 : 1;
+  }
+
+  if (options.command === 'matrix') {
+    const out = buildMatrix(result);
+    if (options.json) console.log(JSON.stringify(out, null, 2));
+    else console.log(out.lines.join('\n'));
+    return 0;
+  }
+
+  if (options.command === 'link') {
+    const out = linkSkill(result, options.targetSkill, {
+      to: options.to,
+      prefer: options.prefer,
+      dryRun: Boolean(options.dryRun),
+      force: Boolean(options.force),
+      includeGlobal: options.includeGlobal,
+      project: options.project || process.cwd(),
+    });
+    if (options.json) console.log(JSON.stringify(out, null, 2));
+    else console.log(out.ok ? out.lines.join('\n') : out.error);
+    return out.ok ? 0 : 1;
+  }
+
+  const { count, securityWarnings, lintWarnings } = summarizeIssues(result);
   const warningCount = securityWarnings.length;
+  const lintWarningCount = lintWarnings.length;
 
   if (options.format === 'json') {
-    console.log(JSON.stringify({ ...result, problemCount: count, warningCount }, null, 2));
+    console.log(JSON.stringify({ ...result, problemCount: count, warningCount, lintWarningCount }, null, 2));
+  } else if (options.format === 'sarif') {
+    console.log(JSON.stringify(formatSarif(result), null, 2));
   } else if (options.format === 'github') {
     console.log(report(result).text);
     const annotations = formatGitHubAnnotations(result);
     if (annotations.length) console.log(annotations.join('\n'));
-    writeGitHubFiles(result, count, warningCount);
+    writeGitHubFiles(result, count, warningCount, lintWarningCount);
   } else {
     console.log(report(result).text);
   }

@@ -48,8 +48,16 @@ inputs:
     description: 'Skip security scan of skill files and scripts'
     required: false
     default: 'false'
+  strict:
+    description: 'Fail with exit code 1 on quality lint warnings (bloat, orphan assets, non-executable scripts)'
+    required: false
+    default: 'false'
+  no-lint:
+    description: 'Skip quality lint checks'
+    required: false
+    default: 'false'
   format:
-    description: 'Output format: text, json, or github (annotations + step summary)'
+    description: 'Output format: text, json, github, or sarif'
     required: false
     default: 'github'
 
@@ -69,6 +77,9 @@ outputs:
   security-warnings:
     description: 'Number of non-fatal security warnings detected'
     value: ${{ steps.doctor.outputs.security-warnings }}
+  lint-warnings:
+    description: 'Number of non-fatal quality lint warnings detected'
+    value: ${{ steps.doctor.outputs.lint-warnings }}
 
 runs:
   using: 'composite'
@@ -89,6 +100,8 @@ runs:
         INPUT_FIX: ${{ inputs.fix }}
         INPUT_SECURITY: ${{ inputs.security }}
         INPUT_NO_SECURITY: ${{ inputs.no-security }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_NO_LINT: ${{ inputs.no-lint }}
         INPUT_FORMAT: ${{ inputs.format }}
       run: |
         ARGS=(--project "$INPUT_PROJECT")
@@ -128,6 +141,12 @@ runs:
         fi
         if [ "$INPUT_NO_SECURITY" = "true" ]; then
           ARGS+=(--no-security)
+        fi
+        if [ "$INPUT_STRICT" = "true" ]; then
+          ARGS+=(--strict)
+        fi
+        if [ "$INPUT_NO_LINT" = "true" ]; then
+          ARGS+=(--no-lint)
         fi
         if [ -n "$INPUT_FORMAT" ]; then
           ARGS+=(--format "$INPUT_FORMAT")

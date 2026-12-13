@@ -83,25 +83,30 @@ skills-doctor
 npx agent-skills-doctor --harness claude-code --top 10 --budget 4000
 ```
 
-**2. Deduplicate and sync skills across harnesses via symlinks**
+**2. Deduplicate and link skills safely across harnesses via symlinks**
 
-Preview changes safely first, then apply atomic symlink swaps pointing to your canonical folder:
+Preview changes safely first, then deduplicate identical copies (`--safe` skips drifted copies) or link a skill to another harness:
 
 ```bash
-npx agent-skills-doctor --sync --prefer ~/.agents/skills --dry-run
+npx agent-skills-doctor --sync --safe --dry-run
 npx agent-skills-doctor --sync --prefer ~/.agents/skills
+npx agent-skills-doctor link frontend-audit --to cursor
 ```
 
-**3. Inspect a skill or diff drifted copies across roots**
+**3. Inspect, check, search, or view a cross-harness matrix**
 
 ```bash
+npx agent-skills-doctor check ./skills/my-skill
 npx agent-skills-doctor inspect frontend-audit
 npx agent-skills-doctor diff frontend-audit
+npx agent-skills-doctor search cloudflare
+npx agent-skills-doctor matrix
 ```
 
-**4. Auto-repair mismatched folder names and broken symlinks**
+**4. Scaffold a skill and auto-repair safe issues**
 
 ```bash
+npx agent-skills-doctor init my-new-skill
 npx agent-skills-doctor --fix
 ```
 
@@ -117,6 +122,7 @@ npx agent-skills-doctor --security
 
 - **Invalid Skills**: Flags skills skipped by harnesses due to invalid frontmatter, mismatched directory names, missing descriptions, or invalid characters.
 - **Missing Assets & Scripts**: Detects referenced companion scripts (e.g. `scripts/run.sh`) or relative markdown links pointing to files missing on disk.
+- **Quality & Progressive Disclosure Lint**: Flags bloated `SKILL.md` files (>500 lines), short descriptions (<12 chars), orphaned companion files in `scripts/`/`references/`, and shell scripts with shebangs missing `+x` permissions (`--strict` fails on warnings too; `--fix` repairs permissions).
 - **Security & Risk Audit**: Scans `SKILL.md` and companion scripts for hidden/bidi Unicode control characters, prompt-override instructions, obfuscated `base64 | sh` execution, credential exfiltration, and `curl | sh` pipes (`--security` fails on warnings too).
 - **Dangling Symlinks**: Finds symlinks pointing to non-existent targets.
 - **Skill Drift**: Detects skills with identical names but different content (SHA-256 hash comparison across agent directories).
@@ -157,32 +163,46 @@ npx agent-skills-doctor --security
 
 ```text
 usage: skills-doctor [options]
-       skills-doctor diff <skill> [options]
+       skills-doctor check [path] [options]
        skills-doctor inspect <skill> [options]
+       skills-doctor diff <skill> [options]
+       skills-doctor search [query] [options]
+       skills-doctor list [query] [options]
+       skills-doctor matrix [options]
+       skills-doctor link <skill> --to <harness|dir> [options]
+       skills-doctor init [name] [options]
 
 Health check, linter, and token auditor for agent skills across every harness root.
 
 Options:
-  --fix             automatically repair safe issues (rename mismatched folders, remove broken links)
-  --sync            replace duplicate/stale skill copies with symlinks to the newest or --prefer root
-  --prefer <root>   preferred source root for --sync (e.g. ~/.agents/skills or agents)
-  --dry-run         preview --sync changes without modifying files
-  --harness <name>  audit catalog/budget for a specific harness (e.g. claude-code, cursor, all)
-  --budget <n>      fail with exit code 1 if metadata exceeds token limit
-  --window <n>      context window size for percentage display (default: 200000)
-  --top <n>         display top N skills by token cost
-  --by <metric>     metric to sort top skills by: catalog (default) or payload
-  --security        fail on security warnings (e.g. curl | sh) in addition to high-severity risks
-  --no-security     skip security scan of skill files and scripts
-  --format <fmt>    output format: text (default), json, or github (annotations + step summary)
-  --json            machine-readable output (alias for --format json)
-  --project <dir>   directory to resolve project roots against (default: cwd)
-  --no-global       skip user-level global roots
-  --no-project      skip project-level roots
-  --root <dir>      extra root to scan (repeatable)
-  --ignore <name>   ignore drift/missing/invalid/security issues for a skill (repeatable)
-  -v, --version     show version number
-  -h, --help        show this help text
+  --fix                   repair safe issues (rename folders, remove broken links, chmod +x scripts)
+  --sync                  replace duplicate/stale skill copies with symlinks to newest or --prefer root
+  --safe                  with --sync, only link identical copies (skip drifted copies)
+  --prefer <root>         preferred source root for --sync or link (e.g. ~/.agents/skills or agents)
+  --to <harness|dir>      target harness or directory for link subcommand
+  --force                 overwrite existing target in link or init
+  --dry-run               preview --sync or link changes without modifying files
+  --harness <name>        audit catalog/budget for a specific harness (e.g. claude-code, cursor, all)
+  --budget <n>            fail with exit code 1 if metadata exceeds token limit
+  --window <n>            context window size for percentage display (default: 200000)
+  --top <n>               display top N skills by token cost
+  --by <metric>           metric to sort top skills by: catalog (default) or payload
+  --max-lines <n>         line limit before bloat lint warning (default: 500)
+  --strict                fail with exit code 1 on quality lint warnings (bloat, orphan, non-executable)
+  --no-lint               skip quality lint checks
+  --security              fail on security warnings (e.g. curl | sh) in addition to high-severity risks
+  --no-security           skip security scan of skill files and scripts
+  --format <fmt>          output format: text (default), json, github, or sarif
+  --json                  machine-readable output (alias for --format json)
+  --project <dir>         directory to resolve project roots against (default: cwd)
+  --no-global             skip user-level global roots
+  --no-project            skip project-level roots
+  --root <dir>            extra root to scan (repeatable)
+  --ignore <name>         ignore all issues for a skill (repeatable)
+  --ignore-rule <rule>    ignore a specific security or lint rule globally (repeatable)
+  --config                with init, generate a starter .skills-doctor.json file
+  -v, --version           show version number
+  -h, --help              show this help text
 ```
 
 ### Configuration File (`.skills-doctor.json`)
@@ -194,10 +214,16 @@ You can persist project defaults in a `.skills-doctor.json` file at the project 
   "harness": "claude-code",
   "budget": 4000,
   "window": 200000,
+  "maxLines": 500,
   "noGlobal": true,
   "security": true,
+  "strict": false,
   "format": "text",
   "ignore": ["intentional-override"],
+  "ignoreRules": {
+    "notion": ["pipe-to-shell"],
+    "*": ["weak-description"]
+  },
   "roots": ["custom/skills"]
 }
 ```

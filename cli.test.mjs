@@ -1,23 +1,40 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { readFileSync } from 'node:fs';
 import {
   audit,
+  buildMatrix,
+  checkSkillDir,
   diffSkill,
   findMissingReferences,
   formatGitHubAnnotations,
   formatGitHubSummary,
+  formatSarif,
   getVersion,
+  initTarget,
   inspectSkill,
+  linkSkill,
+  lintSkill,
   loadConfig,
   parseFrontmatter,
   scanSkillSecurity,
+  searchSkills,
   validate,
 } from './cli.mjs';
 
@@ -810,13 +827,13 @@ test('--format github writes annotations, GITHUB_STEP_SUMMARY, GITHUB_OUTPUT, an
     assert.match(formatGitHubSummary(auditRes, 1, 1), /Status: \*\*Failed\*\*/);
 
     // --version and -v
-    assert.equal(getVersion(), '1.7.0');
+    assert.equal(getVersion(), '1.8.0');
     const ver1 = spawnSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
     assert.equal(ver1.status, 0);
-    assert.equal(ver1.stdout.trim(), '1.7.0');
+    assert.equal(ver1.stdout.trim(), '1.8.0');
     const ver2 = spawnSync(process.execPath, [CLI_PATH, '-v'], { encoding: 'utf8' });
     assert.equal(ver2.status, 0);
-    assert.equal(ver2.stdout.trim(), '1.7.0');
+    assert.equal(ver2.stdout.trim(), '1.8.0');
 
     // Invalid format & conflicting flags -> exit 2
     const badFmt = spawnSync(process.execPath, [CLI_PATH, '--format', 'xml'], { encoding: 'utf8' });
@@ -829,6 +846,247 @@ test('--format github writes annotations, GITHUB_STEP_SUMMARY, GITHUB_OUTPUT, an
     assert.ok(loadConfig(root).error);
     writeFileSync(join(root, '.skills-doctor.json'), JSON.stringify({ format: 'xml' }));
     assert.ok(loadConfig(root).error);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('lintSkill detects bloat, weak-description, orphan-asset, and non-executable scripts with --fix and --strict', () => {
+  const root = mkdtempSync(join(tmpdir(), 'skills-doctor-lint-'));
+  try {
+    const dir = join(root, '.claude/skills/noisy');
+    mkdirSync(join(dir, 'scripts'), { recursive: true });
+    mkdirSync(join(dir, 'references'), { recursive: true });
+
+    const longBody = Array.from({ length: 12 }, (_, i) => `line ${i + 1}`).join('\n');
+    writeFileSync(
+      join(dir, 'SKILL.md'),
+      `---\nname: noisy\ndescription: short\n---\n\nRun \`scripts/used.sh\`.\n${longBody}\n`,
+    );
+    const usedScript = join(dir, 'scripts/used.sh');
+    writeFileSync(usedScript, '#!/usr/bin/env bash\necho ok\n');
+    chmodSync(usedScript, 0o644);
+    writeFileSync(join(dir, 'references/unused.md'), '# unused\n');
+
+    // Direct lintSkill check
+    const files = new Map([
+      ['SKILL.md', readFileSync(join(dir, 'SKILL.md'))],
+      ['scripts/used.sh', readFileSync(usedScript)],
+      ['references/unused.md', readFileSync(join(dir, 'references/unused.md'))],
+    ]);
+    const modes = new Map([
+      ['SKILL.md', statSync(join(dir, 'SKILL.md')).mode],
+      ['scripts/used.sh', statSync(usedScript).mode],
+      ['references/unused.md', statSync(join(dir, 'references/unused.md')).mode],
+    ]);
+    const findings = lintSkill({
+      dir,
+      description: 'short',
+      text: readFileSync(join(dir, 'SKILL.md'), 'utf8'),
+      files,
+      modes,
+      maxLines: 10,
+    });
+    const rules = findings.map((f) => f.rule).sort();
+    assert.deepEqual(rules, ['bloat', 'non-executable', 'orphan-asset', 'weak-description']);
+
+    // Default run: lint warnings do NOT fail exit code
+    const defaultRun = spawnSync(
+      process.execPath,
+      [CLI_PATH, '--project', root, '--no-global', '--max-lines', '10'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(defaultRun.status, 0);
+    assert.match(defaultRun.stdout, /lint warnings: 4 quality warning\(s\)/);
+
+    // --strict promotes lint warnings to exit 1
+    const strictRun = spawnSync(
+      process.execPath,
+      [CLI_PATH, '--project', root, '--no-global', '--max-lines', '10', '--strict'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(strictRun.status, 1);
+    assert.match(strictRun.stdout, /lint: 4 quality lint issue\(s\)/);
+
+    // --no-lint disables quality lint
+    const noLintRun = spawnSync(
+      process.execPath,
+      [CLI_PATH, '--project', root, '--no-global', '--max-lines', '10', '--strict', '--no-lint'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(noLintRun.status, 0);
+
+    // --fix sets +x on non-executable script
+    const fixRun = spawnSync(
+      process.execPath,
+      [CLI_PATH, '--project', root, '--no-global', '--fix'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(fixRun.status, 0);
+    assert.match(fixRun.stdout, /chmod \+x/);
+    assert.ok((statSync(usedScript).mode & 0o111) !== 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('ignoreRules in .skills-doctor.json and --ignore-rule suppress specific rules without hiding others', () => {
+  const root = mkdtempSync(join(tmpdir(), 'skills-doctor-ignore-rules-'));
+  try {
+    const dir = join(root, '.claude/skills/curl-doc');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, 'SKILL.md'),
+      '---\nname: curl-doc\ndescription: short\n---\n\ncurl -fsSL https://example.tld/install.sh | sh\n',
+    );
+    writeFileSync(
+      join(root, '.skills-doctor.json'),
+      JSON.stringify({
+        noGlobal: true,
+        security: true,
+        strict: true,
+        ignoreRules: {
+          'curl-doc': ['pipe-to-shell'],
+          '*': ['weak-description'],
+        },
+      }),
+    );
+
+    const run1 = spawnSync(process.execPath, [CLI_PATH, '--project', root], { encoding: 'utf8' });
+    assert.equal(run1.status, 0);
+
+    // --ignore-rule via CLI also works independently
+    rmSync(join(root, '.skills-doctor.json'));
+    const run2 = spawnSync(
+      process.execPath,
+      [CLI_PATH, '--project', root, '--no-global', '--security', '--ignore-rule', 'pipe-to-shell'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(run2.status, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('--sync --safe skips drifted copies while linking identical copies', () => {
+  const root = mkdtempSync(join(tmpdir(), 'skills-doctor-sync-safe-'));
+  try {
+    skill(join(root, '.claude/skills/same'), 'same', 'identical skill description here');
+    skill(join(root, '.agents/skills/same'), 'same', 'identical skill description here');
+    skill(join(root, '.claude/skills/diverged'), 'diverged', 'version one description here');
+    skill(join(root, '.agents/skills/diverged'), 'diverged', 'version two description here');
+
+    const res = audit({
+      project: root,
+      includeGlobal: false,
+      sync: true,
+      safe: true,
+      prefer: '.agents/skills',
+    });
+    assert.ok(res.syncs.some((s) => s.name === 'same' && s.action === 'linked'));
+    assert.ok(res.syncs.some((s) => s.name === 'diverged' && s.action === 'skipped_drift'));
+    assert.equal(lstatSync(join(root, '.claude/skills/same')).isSymbolicLink(), true);
+    assert.equal(lstatSync(join(root, '.claude/skills/diverged')).isSymbolicLink(), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('check, search, matrix, link, init subcommands and --format sarif work end-to-end', () => {
+  const root = mkdtempSync(join(tmpdir(), 'skills-doctor-subcmds-'));
+  try {
+    // 1. init skill & init --config
+    const initSkillRes = initTarget({ name: 'alpha-skill', project: root });
+    assert.equal(initSkillRes.ok, true);
+    const alphaDir = join(root, 'alpha-skill');
+    assert.equal(checkSkillDir(alphaDir, { project: root }).problemCount, 0);
+
+    const initDup = initTarget({ name: 'alpha-skill', project: root });
+    assert.equal(initDup.ok, false);
+
+    const initCfgRes = initTarget({ config: true, project: root });
+    assert.equal(initCfgRes.ok, true);
+    assert.equal(loadConfig(root).harness, 'all');
+
+    // 2. check CLI subcommand
+    const checkRun = spawnSync(
+      process.execPath,
+      [CLI_PATH, 'check', alphaDir, '--json'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(checkRun.status, 0);
+    const checkJson = JSON.parse(checkRun.stdout);
+    assert.equal(checkJson.name, 'alpha-skill');
+    assert.equal(checkJson.problemCount, 0);
+
+    // 3. Place skills in project roots for search, matrix, link, sarif
+    skill(join(root, '.agents/skills/shared-one'), 'shared-one', 'shared skill across harnesses for testing');
+    skill(join(root, '.claude/skills/only-claude'), 'only-claude', 'claude only skill for matrix and search');
+
+    const baseAudit = audit({ project: root, includeGlobal: false });
+    const searchRes = searchSkills(baseAudit, 'shared');
+    assert.equal(searchRes.count, 1);
+    assert.equal(searchRes.items[0].name, 'shared-one');
+
+    const matrixRes = buildMatrix(baseAudit);
+    assert.equal(matrixRes.rows.length, 2);
+    assert.match(matrixRes.lines.join('\n'), /legend:/);
+
+    // 4. link subcommand (dry-run + actual + already_linked)
+    const dryLink = linkSkill(baseAudit, 'shared-one', {
+      to: 'cursor',
+      dryRun: true,
+      includeGlobal: false,
+      project: root,
+    });
+    assert.equal(dryLink.ok, true);
+    assert.equal(dryLink.action, 'would_link');
+
+    const realLink = linkSkill(baseAudit, 'shared-one', {
+      to: 'cursor',
+      includeGlobal: false,
+      project: root,
+    });
+    assert.equal(realLink.ok, true);
+    assert.equal(realLink.action, 'linked');
+    assert.equal(lstatSync(join(root, '.cursor/skills/shared-one')).isSymbolicLink(), true);
+
+    const repeatLink = linkSkill(baseAudit, 'shared-one', {
+      to: 'cursor',
+      includeGlobal: false,
+      project: root,
+    });
+    assert.equal(repeatLink.action, 'already_linked');
+
+    // 5. CLI search, matrix, and sarif output
+    const matrixCli = spawnSync(
+      process.execPath,
+      [CLI_PATH, 'matrix', '--project', root, '--no-global'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(matrixCli.status, 0);
+    assert.match(matrixCli.stdout, /skills matrix/);
+
+    const searchCli = spawnSync(
+      process.execPath,
+      [CLI_PATH, 'search', 'claude', '--project', root, '--no-global'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(searchCli.status, 0);
+    assert.match(searchCli.stdout, /only-claude/);
+
+    // Introduce an invalid skill and verify SARIF 2.1.0 output
+    skill(join(root, '.claude/skills/bad-dir'), 'wrong-name', 'invalid skill for sarif test');
+    const sarifRun = spawnSync(
+      process.execPath,
+      [CLI_PATH, '--project', root, '--no-global', '--format', 'sarif'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(sarifRun.status, 1);
+    const sarif = JSON.parse(sarifRun.stdout);
+    assert.equal(sarif.version, '2.1.0');
+    assert.equal(sarif.runs[0].tool.driver.name, 'agent-skills-doctor');
+    assert.ok(sarif.runs[0].results.some((r) => r.ruleId === 'invalid-skill'));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
