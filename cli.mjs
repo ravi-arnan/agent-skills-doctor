@@ -39,7 +39,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 
-const FALLBACK_VERSION = '1.8.0';
+const FALLBACK_VERSION = '1.9.0';
 
 export function getVersion() {
   try {
@@ -216,6 +216,27 @@ const SECURITY_RULES = [
     message: 'network command references sensitive credential path',
   },
   {
+    id: 'hardcoded-secret',
+    severity: 'high',
+    re: /(?:-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----|\b(?:sk-(?:proj-|ant-|live-)?[A-Za-z0-9_-]{24,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{20,}|AIza[0-9A-Za-z_-]{35})\b)/,
+    skipMatchRe: /(?:xxxx+|example|dummy|placeholder|your[_-]|redacted|\.\.\.)/i,
+    message: 'contains hardcoded secret, API key, or private key',
+  },
+  {
+    id: 'destructive-command',
+    severity: 'warn',
+    re: /(?:\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+(?:\/(?:\s|$|\*|["'])|~(?:\/(?:\s|$|\*|["']))|\$HOME(?:\/(?:\s|$|\*|["'])))|\bchmod\s+-R\s+777\s+(?:\/|~|\$HOME)\b|\bdd\s+if=[^\n]{0,80}\bof=\/dev\/(?:sd|nvme|hd|disk)[a-z0-9]+\b|\bmkfs(?:\.[a-z0-9]+)?\s+\/dev\/)/i,
+    skipMatchRe: /<[^>]+>|\.\.\./,
+    message: 'contains potentially destructive system command',
+  },
+  {
+    id: 'sensitive-read',
+    severity: 'warn',
+    re: /\b(?:cat|head|tail|less|more|grep|awk|sed|cp|scp|tar|zip|base64|source)\s+[^\n]{0,80}(?:(?:~|\$HOME)\/\.ssh\/id_[a-z0-9_]+(?:\.pub)?|(?:~|\$HOME)\/\.aws\/credentials|~\/\.npmrc|~\/\.netrc|~\/\.kube\/config|(?:^|[\s"'/])\.env(?:\.(?:local|prod|production))?(?=$|[\s"';|&]))/i,
+    skipMatchRe: /\.pub$|\.env\.(?:example|sample|template)|<[^>]+>|\.\.\./i,
+    message: 'reads sensitive credential or environment file directly',
+  },
+  {
     id: 'pipe-to-shell',
     severity: 'warn',
     re: /\b(?:curl|wget)\b[^\n|]{0,200}\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b/i,
@@ -223,6 +244,32 @@ const SECURITY_RULES = [
     message: 'pipes remote content directly to shell (curl/wget | sh)',
   },
 ];
+
+function scanFrontmatterSecurity(parsedFm, dir, file = 'SKILL.md') {
+  const findings = [];
+  const allowedTools = parsedFm?.fields?.['allowed-tools'];
+  if (!allowedTools) return findings;
+  const entries = Array.isArray(allowedTools.value)
+    ? allowedTools.value
+    : typeof allowedTools.value === 'string'
+      ? allowedTools.value.split(/\s+/).filter(Boolean)
+      : [];
+  const wildcard = entries.find((entry) => {
+    const clean = String(entry).trim().replace(/^["']|["']$/g, '');
+    return clean === '*' || /^[A-Za-z0-9_.:-]+\(\s*\*\s*\)$/.test(clean);
+  });
+  if (wildcard) {
+    findings.push({
+      relFile: file,
+      file: join(dir, file),
+      line: allowedTools.line || 1,
+      rule: 'unconstrained-tools',
+      severity: 'warn',
+      message: `allowed-tools grants unconstrained wildcard permission "${wildcard}"`,
+    });
+  }
+  return findings;
+}
 
 function isScannableText(relFile, buf) {
   if (buf.length === 0 || buf.length > SECURITY_MAX_BYTES) return false;
@@ -268,24 +315,63 @@ function normalizeMarkdown(text) {
   return text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
 }
 
-// Only `name` and `description` are read; a full YAML parser is not worth it
-// here. Supports single-line quoted/unquoted values as well as multi-line
-// block scalars (`|`, `>`, `|-`, `>-`) and indented continuations.
-export function parseFrontmatter(text) {
+const CORE_FRONTMATTER_KEYS = new Set([
+  'name',
+  'description',
+  'license',
+  'compatibility',
+  'metadata',
+  'allowed-tools',
+]);
+
+const KNOWN_EXTENSION_KEYS = new Set([
+  'argument-hint',
+  'disable-model-invocation',
+  'user-invocable',
+  'when_to_use',
+  'paths',
+  'context',
+  'agent',
+  'model',
+  'hooks',
+  'effort',
+  'shell',
+  'version',
+  'author',
+  'tags',
+  'globs',
+  'alwaysApply',
+  'triggers',
+  'origin',
+  'platforms',
+  'prerequisites',
+  'homepage',
+  'repository',
+]);
+
+// Parses top-level YAML frontmatter fields without a YAML dependency.
+// Supports quoted/unquoted scalars, multi-line block scalars (`|`, `>`, `|-`, `>-`),
+// indented continuations, string lists (`- item`), and simple string maps (`k: v`).
+export function parseFrontmatterFields(text) {
   const normalized = normalizeMarkdown(text);
   const block = FRONTMATTER_BLOCK_RE.exec(normalized);
-  if (!block) return {};
+  if (!block) return { name: '', description: '', fields: {}, keys: [] };
   const lines = block[1].split('\n');
   const fields = {};
+  const keys = [];
 
   for (let i = 0; i < lines.length; i++) {
     const keyMatch = /^([a-zA-Z0-9_-]+):\s*(.*)$/.exec(lines[i]);
     if (!keyMatch) continue;
     const [, key, rawVal] = keyMatch;
-    if (key !== 'name' && key !== 'description') continue;
-
+    const lineNum = i + 2; // line 1 is opening ---
     const val = rawVal.trim();
     const blockMatch = /^([|>])([+-])?\d*$/.exec(val);
+    let value;
+    let isMap = false;
+    let isList = false;
+    let nestedNonString = false;
+
     if (blockMatch || val === '') {
       const style = blockMatch ? blockMatch[1] : 'plain';
       const chomp = blockMatch ? blockMatch[2] || '' : '';
@@ -309,8 +395,37 @@ export function parseFrontmatter(text) {
         if (chomp === '+') break;
         collected.pop();
       }
-      if (style === '|') {
-        fields[key] = collected.join('\n');
+      const nonEmpty = collected.filter((l) => l.trim() !== '' && !l.trim().startsWith('#'));
+      if (style === 'plain' && nonEmpty.length > 0 && nonEmpty.every((l) => /^-\s+/.test(l))) {
+        isList = true;
+        value = nonEmpty.map((l) => l.replace(/^-\s+/, '').trim().replace(/^["']|["']$/g, ''));
+      } else if (style === 'plain' && key === 'metadata' && nonEmpty.length > 0) {
+        const mapObj = {};
+        let allKv = true;
+        for (const l of nonEmpty) {
+          if (/^[ \t]+/.test(l)) {
+            nestedNonString = true;
+            continue;
+          }
+          const kv = /^([a-zA-Z0-9_.-]+):\s*(.*)$/.exec(l);
+          if (!kv) {
+            allKv = false;
+            break;
+          }
+          const rawMapVal = kv[2].trim();
+          if (rawMapVal === '' || rawMapVal.startsWith('[') || rawMapVal.startsWith('{')) {
+            nestedNonString = true;
+          }
+          mapObj[kv[1]] = rawMapVal.replace(/^["']|["']$/g, '');
+        }
+        if (allKv && Object.keys(mapObj).length > 0) {
+          isMap = true;
+          value = mapObj;
+        } else {
+          value = nonEmpty.map((l) => l.trim()).join('\n');
+        }
+      } else if (style === '|') {
+        value = collected.join('\n');
       } else {
         const paragraphs = [];
         let current = [];
@@ -325,14 +440,51 @@ export function parseFrontmatter(text) {
           }
         }
         if (current.length) paragraphs.push(current.join(' '));
-        fields[key] = paragraphs.join('\n');
+        value = paragraphs.join('\n');
       }
+    } else if (val.startsWith('[') && val.endsWith(']')) {
+      isList = true;
+      const inner = val.slice(1, -1).trim();
+      value = inner
+        ? inner
+            .split(',')
+            .map((item) => item.trim().replace(/^["']|["']$/g, ''))
+            .filter(Boolean)
+        : [];
+    } else if (val.startsWith('{') && val.endsWith('}')) {
+      isMap = true;
+      const inner = val.slice(1, -1).trim();
+      const mapObj = {};
+      if (inner) {
+        for (const part of inner.split(',')) {
+          const sep = part.indexOf(':');
+          if (sep === -1) continue;
+          const k = part.slice(0, sep).trim().replace(/^["']|["']$/g, '');
+          const v = part.slice(sep + 1).trim().replace(/^["']|["']$/g, '');
+          if (k) mapObj[k] = v;
+        }
+      }
+      value = mapObj;
     } else {
-      fields[key] = val.replace(/^["']|["']$/g, '');
+      value = val.replace(/^["']|["']$/g, '');
     }
+
+    if (!Object.prototype.hasOwnProperty.call(fields, key)) keys.push(key);
+    fields[key] = { value, raw: val, line: lineNum, isMap, isList, nestedNonString };
   }
 
-  return { name: fields.name || '', description: fields.description || '' };
+  return {
+    name: typeof fields.name?.value === 'string' ? fields.name.value : '',
+    description: typeof fields.description?.value === 'string' ? fields.description.value : '',
+    fields,
+    keys,
+  };
+}
+
+// Backwards-compatible wrapper returning `{ name, description }`.
+export function parseFrontmatter(text) {
+  const { name, description } = parseFrontmatterFields(text);
+  return { name, description };
 }
 
 // Scans SKILL.md body for relative links or companion script paths that do not exist on disk.
@@ -427,8 +579,8 @@ export function findMissingReferences(text, dir) {
   return missing;
 }
 
-// The rules Command Code enforces before a skill is allowed to load.
-export function validate(name, dirName, description, { unclosed = false } = {}) {
+// The rules enforced by agent-skills-doctor (agentskills.io + Command Code).
+export function validate(name, dirName, description, { unclosed = false, fields = null } = {}) {
   if (unclosed) return ['unclosed frontmatter block (missing closing ---)'];
   const problems = [];
   if (!name) {
@@ -442,6 +594,40 @@ export function validate(name, dirName, description, { unclosed = false } = {}) 
   }
   if (!description) problems.push('missing description');
   else if (description.length > 1024) problems.push('description is longer than 1024 characters');
+
+  if (fields && typeof fields === 'object') {
+    const compat = fields.compatibility;
+    if (compat) {
+      if (typeof compat.value !== 'string' || !compat.value.trim()) {
+        problems.push('compatibility must be a non-empty string (1-500 characters)');
+      } else if (compat.value.length > 500) {
+        problems.push('compatibility is longer than 500 characters');
+      }
+    }
+
+    const license = fields.license;
+    if (license && (typeof license.value !== 'string' || !license.value.trim())) {
+      problems.push('license must be a non-empty string');
+    }
+
+    const metadata = fields.metadata;
+    if (metadata && !metadata.isMap) {
+      problems.push('metadata must be a key-value mapping');
+    }
+
+    const allowedTools = fields['allowed-tools'];
+    if (allowedTools) {
+      const validStr = typeof allowedTools.value === 'string' && allowedTools.value.trim().length > 0;
+      const validList =
+        Array.isArray(allowedTools.value) &&
+        allowedTools.value.length > 0 &&
+        allowedTools.value.every((t) => typeof t === 'string' && t.trim().length > 0);
+      if (!validStr && !validList) {
+        problems.push('allowed-tools must be a non-empty string or list of strings');
+      }
+    }
+  }
+
   return problems;
 }
 
@@ -463,9 +649,124 @@ function findSkillFile(dir) {
 
 const DEFAULT_MAX_LINES = 500;
 const ASSET_DIR_RE = /^(?:scripts|references|reference|templates|resources|assets)\//i;
-const VALID_LINT_RULES = new Set(['bloat', 'weak-description', 'orphan-asset', 'non-executable']);
+const VALID_LINT_RULES = new Set([
+  'bloat',
+  'weak-description',
+  'orphan-asset',
+  'non-executable',
+  'windows-path',
+  'nested-reference',
+  'unknown-frontmatter-field',
+  'metadata-nested-value',
+  'trigger-overlap',
+]);
 
-export function lintSkill({ dir, file = 'SKILL.md', description = '', text = '', files = new Map(), modes = new Map(), maxLines = DEFAULT_MAX_LINES }) {
+const OVERLAP_STOP_WORDS = new Set([
+  'the', 'and', 'for', 'with', 'this', 'that', 'when', 'use', 'user', 'uses', 'using',
+  'skill', 'skills', 'from', 'into', 'about', 'also', 'asks', 'want', 'wants', 'help',
+  'helps', 'you', 'your', 'are', 'not', 'but', 'can', 'will', 'all', 'any', 'has',
+  'have', 'been', 'more', 'such', 'like', 'over', 'only', 'each', 'both', 'need',
+  'needs', 'should', 'would', 'could', 'does', 'make', 'makes', 'file', 'files',
+  'work', 'works', 'project', 'projects', 'code', 'run', 'runs', 'running', 'create',
+  'check', 'tool', 'tools', 'agent', 'agents', 'based', 'guide', 'guides', 'task',
+  'tasks', 'workflow', 'workflows', 'support', 'supports',
+]);
+
+function descriptionTokens(text) {
+  const words = String(text || '')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 3 && !OVERLAP_STOP_WORDS.has(w));
+  return new Set(words);
+}
+
+const DEFAULT_OVERLAP_THRESHOLD = 0.5;
+
+const LINT_RULE_INFO = [
+  { id: 'bloat', severity: 'warn', description: 'SKILL.md exceeds --max-lines (default 500)' },
+  { id: 'weak-description', severity: 'warn', description: 'description is shorter than 12 characters' },
+  { id: 'orphan-asset', severity: 'warn', description: 'companion file in scripts/references/assets is unreferenced' },
+  { id: 'non-executable', severity: 'warn', description: 'script with shebang (#!) lacks +x permission' },
+  { id: 'windows-path', severity: 'warn', description: 'skill-relative path uses Windows backslash (\\)' },
+  { id: 'nested-reference', severity: 'warn', description: 'references/ link is nested more than one level deep' },
+  { id: 'unknown-frontmatter-field', severity: 'warn', description: 'frontmatter key outside agentskills.io spec and known extensions' },
+  { id: 'metadata-nested-value', severity: 'warn', description: 'metadata contains nested values instead of string-to-string pairs' },
+  { id: 'trigger-overlap', severity: 'warn', description: 'description overlaps >= threshold with another skill' },
+];
+
+export function listRules() {
+  const security = [
+    ...SECURITY_RULES.map((r) => ({ id: r.id, category: 'security', severity: r.severity, description: r.message })),
+    {
+      id: 'unconstrained-tools',
+      category: 'security',
+      severity: 'warn',
+      description: 'allowed-tools grants unconstrained wildcard permission (e.g. Bash(*))',
+    },
+  ];
+  const lint = LINT_RULE_INFO.map((r) => ({ id: r.id, category: 'lint', severity: r.severity, description: r.description }));
+  const rules = [...security, ...lint];
+  const idPad = Math.max(...rules.map((r) => r.id.length), 12);
+  const lines = ['rules:'];
+  for (const r of rules) {
+    lines.push(`  ${r.id.padEnd(idPad)}  ${r.category.padEnd(8)}  ${r.severity.padEnd(4)}  ${r.description}`);
+  }
+  return { rules, lines };
+}
+
+export function detectTriggerOverlaps(skills, { threshold = DEFAULT_OVERLAP_THRESHOLD } = {}) {
+  // Deduplicate by skill name so identical/drifted copies across roots do not collide with themselves
+  const unique = [];
+  const seenNames = new Set();
+  for (const s of skills) {
+    if (!s?.name || seenNames.has(s.name)) continue;
+    seenNames.add(s.name);
+    const tokens = descriptionTokens(s.description);
+    if (tokens.size < 3) continue;
+    unique.push({ name: s.name, dir: s.dir, root: s.root, path: s.path, tokens });
+  }
+  unique.sort((a, b) => a.name.localeCompare(b.name));
+
+  const overlaps = [];
+  for (let i = 0; i < unique.length; i++) {
+    for (let j = i + 1; j < unique.length; j++) {
+      const a = unique[i];
+      const b = unique[j];
+      const shared = [];
+      for (const t of a.tokens) {
+        if (b.tokens.has(t)) shared.push(t);
+      }
+      if (shared.length < 3) continue;
+      const unionSize = a.tokens.size + b.tokens.size - shared.length;
+      const similarity = unionSize > 0 ? shared.length / unionSize : 0;
+      if (similarity >= threshold) {
+        overlaps.push({
+          a: a.name,
+          b: b.name,
+          similarity: Number(similarity.toFixed(2)),
+          shared: shared.sort().slice(0, 6),
+          dir: a.dir,
+          root: a.root,
+          file: a.path || join(a.dir, 'SKILL.md'),
+          relFile: basename(a.path || 'SKILL.md'),
+          line: 1,
+        });
+      }
+    }
+  }
+  return overlaps;
+}
+
+export function lintSkill({
+  dir,
+  file = 'SKILL.md',
+  description = '',
+  text = '',
+  files = new Map(),
+  modes = new Map(),
+  maxLines = DEFAULT_MAX_LINES,
+  frontmatter = null,
+}) {
   const findings = [];
   const skillPath = join(dir, file);
   const lineCount = text ? text.split('\n').length : 0;
@@ -490,6 +791,74 @@ export function lintSkill({ dir, file = 'SKILL.md', description = '', text = '',
       line: 1,
       message: `description is short (${description.length} chars); include clear trigger phrases`,
     });
+  }
+
+  // Frontmatter portability check (unknown keys outside agentskills.io + known extensions)
+  if (frontmatter?.keys?.length) {
+    for (const key of frontmatter.keys) {
+      if (!CORE_FRONTMATTER_KEYS.has(key) && !KNOWN_EXTENSION_KEYS.has(key)) {
+        findings.push({
+          rule: 'unknown-frontmatter-field',
+          severity: 'warn',
+          relFile: file,
+          file: skillPath,
+          line: frontmatter.fields[key]?.line || 1,
+          message: `frontmatter field "${key}" is not part of the agentskills.io spec or known harness extensions`,
+        });
+      }
+    }
+    if (frontmatter.fields?.metadata?.isMap && frontmatter.fields.metadata.nestedNonString) {
+      findings.push({
+        rule: 'metadata-nested-value',
+        severity: 'warn',
+        relFile: file,
+        file: skillPath,
+        line: frontmatter.fields.metadata.line || 1,
+        message: 'metadata contains nested values (agentskills.io spec expects string-to-string values)',
+      });
+    }
+  }
+
+  // Check markdown body for backslash Windows paths and deeply nested references/ links
+  if (text) {
+    const cleanBody = normalizeMarkdown(text)
+      .replace(/```[\s\S]*?```/g, (m) => m.replace(/[^\n]/g, ''))
+      .replace(/~~~[\s\S]*?~~~/g, (m) => m.replace(/[^\n]/g, ''))
+      .replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\n]/g, ''));
+    const winPathRe = /(?:\[[^\]]*\]\(|`(?:\.\\)?)(?:scripts|references|reference|templates|resources|assets)\\[a-zA-Z0-9_.\-/\\]+/i;
+    const nestedRefRe = /(?:\[[^\]]*\]\(|`)(?:\.\/)?((?:references|reference)\/[^/\s)`]+\/[^/\s)`]+(?:\.[a-zA-Z0-9]+)?)/i;
+    let sawWinPath = false;
+    let sawNestedRef = false;
+    const bodyLines = cleanBody.split('\n');
+    for (let i = 0; i < bodyLines.length; i++) {
+      const line = bodyLines[i];
+      if (!sawWinPath && winPathRe.test(line)) {
+        sawWinPath = true;
+        findings.push({
+          rule: 'windows-path',
+          severity: 'warn',
+          relFile: file,
+          file: skillPath,
+          line: i + 1,
+          message: 'uses Windows backslash in skill-relative path; prefer forward slashes (/)',
+        });
+      }
+      if (!sawNestedRef) {
+        const nm = nestedRefRe.exec(line);
+        if (nm && !/<.*?>|\*/.test(nm[1])) {
+          sawNestedRef = true;
+          findings.push({
+            rule: 'nested-reference',
+            severity: 'warn',
+            relFile: file,
+            file: skillPath,
+            line: i + 1,
+            message: `reference "${nm[1]}" is nested more than one level deep; keep references/ flat when possible`,
+          });
+        }
+      }
+      if (sawWinPath && sawNestedRef) break;
+    }
   }
 
   // Collect searchable text across all scannable files (excluding the candidate itself when checking orphans)
@@ -555,7 +924,8 @@ function loadSkill(dir, file, { enableSecurity = true, enableLint = true, maxLin
     text = '';
   }
   const unclosed = FRONTMATTER_START_RE.test(text) && !FRONTMATTER_BLOCK_RE.test(text);
-  const { name = '', description = '' } = parseFrontmatter(text);
+  const frontmatter = parseFrontmatterFields(text);
+  const { name = '', description = '' } = frontmatter;
   const dirName = basename(dir);
   let linked = false;
   try {
@@ -567,9 +937,11 @@ function loadSkill(dir, file, { enableSecurity = true, enableLint = true, maxLin
   const payloadChars = text.length;
   const { files, modes, mtimeMs } = walkSkillFiles(dir);
   const hash = hashFiles(files);
-  const security = enableSecurity ? scanSkillSecurity(files, dir) : [];
+  const security = enableSecurity
+    ? [...scanSkillSecurity(files, dir), ...scanFrontmatterSecurity(frontmatter, dir, file)]
+    : [];
   const lint = enableLint
-    ? lintSkill({ dir, file, description: description.trim(), text, files, modes, maxLines })
+    ? lintSkill({ dir, file, description: description.trim(), text, files, modes, maxLines, frontmatter })
     : [];
   return {
     name: name.trim() || dirName,
@@ -588,7 +960,7 @@ function loadSkill(dir, file, { enableSecurity = true, enableLint = true, maxLin
     security,
     lint,
     linked,
-    problems: validate(name.trim(), dirName, description.trim(), { unclosed }),
+    problems: validate(name.trim(), dirName, description.trim(), { unclosed, fields: frontmatter.fields }),
   };
 }
 
@@ -999,6 +1371,34 @@ export function audit(options = {}) {
       })),
     ),
   );
+  const overlapThreshold =
+    typeof options.overlapThreshold === 'number' && !isNaN(options.overlapThreshold)
+      ? options.overlapThreshold
+      : DEFAULT_OVERLAP_THRESHOLD;
+  const triggerOverlaps = enableLint
+    ? detectTriggerOverlaps(
+        present.flatMap((root) =>
+          root.skills
+            .filter((s) => !ignored.has(s.name))
+            .map((s) => ({ name: s.name, description: s.description, dir: s.dir, root: root.rel, path: s.path })),
+        ),
+        { threshold: overlapThreshold },
+      )
+    : [];
+  for (const ov of triggerOverlaps) {
+    lint.push({
+      root: ov.root,
+      dir: ov.dir,
+      name: ov.a,
+      file: ov.file,
+      relFile: ov.relFile,
+      line: ov.line,
+      rule: 'trigger-overlap',
+      severity: 'warn',
+      message: `description overlaps ${Math.round(ov.similarity * 100)}% with "${ov.b}" (shared: ${ov.shared.join(', ')}); clarify trigger boundaries`,
+      ignored: isRuleIgnored(ov.a, 'trigger-overlap', options) || isRuleIgnored(ov.b, 'trigger-overlap', options),
+    });
+  }
 
   let fixes = [];
   if (options.fix) {
@@ -1045,6 +1445,7 @@ export function audit(options = {}) {
     missing,
     security,
     lint,
+    triggerOverlaps,
     budget,
     fixes,
     syncs,
@@ -1252,8 +1653,19 @@ export function inspectSkill(result, skillName) {
 
   for (let i = 0; i < copies.length; i++) {
     const c = copies[i];
+    const secErrs = c.security.filter((f) => f.severity === 'high').length;
+    const secWarns = c.security.filter((f) => f.severity === 'warn').length;
+    const { score: copyScore, grade: copyGrade } = computeHealthScore({
+      invalid: c.problems.length,
+      missing: c.missing.length,
+      securityErrors: secErrs,
+      securityWarnings: secWarns,
+      lintWarnings: c.lint.length,
+    });
+    c.score = copyScore;
+    c.grade = copyGrade;
     lines.push(`  [${i + 1}] ${c.dir}${c.linked ? ` -> ${c.realDir} (symlink)` : ''}`);
-    lines.push(`      harness: ${c.harness} | hash: ${c.hash.slice(0, 8)}${c.date ? ` (${c.date})` : ''}`);
+    lines.push(`      harness: ${c.harness} | hash: ${c.hash.slice(0, 8)}${c.date ? ` (${c.date})` : ''} | score: ${copyScore}/100 (${copyGrade})`);
     lines.push(
       `      tokens: ~${c.tokens} meta (${c.chars} chars) | ~${c.payloadTokens} payload (${c.payloadChars} chars, ${c.payloadLines} lines)`,
     );
@@ -1336,6 +1748,15 @@ export function checkSkillDir(targetPath, options = {}) {
 
   const problemCount =
     invalid.length + missing.length + securityErrors.length + lintErrors.length + (budget?.exceeded ? 1 : 0);
+  const { score, grade } = computeHealthScore({
+    invalid: invalid.length,
+    missing: missing.length,
+    securityErrors: securityErrors.length,
+    securityWarnings: securityWarnings.length,
+    lintErrors: lintErrors.length,
+    lintWarnings: lintWarnings.length,
+    budgetExceeded: Boolean(budget?.exceeded),
+  });
 
   const files = [...walkSkillFiles(dir).files.entries()].map(([path, buf]) => ({ path, bytes: buf.length }));
   const lines = [`check: ${skill.name} (${dir})`];
@@ -1369,6 +1790,7 @@ export function checkSkillDir(targetPath, options = {}) {
   for (const f of lintWarnings) lines.push(`  warning [lint/${f.rule}]: ${f.relFile}:${f.line} ${f.message}`);
 
   lines.push(problemCount === 0 ? 'check: clean (0 problems)' : `check: ${problemCount} problem(s)`);
+  lines.push(`score: ${score}/100 (grade ${grade})`);
 
   return {
     found: true,
@@ -1386,6 +1808,8 @@ export function checkSkillDir(targetPath, options = {}) {
     lintWarnings,
     budget,
     fixes,
+    score,
+    grade,
     problemCount,
     lines,
   };
@@ -1460,6 +1884,21 @@ export function searchSkills(result, query = '', options = {}) {
     }
   }
   return { found: items.length > 0 || !q, query, count: items.length, items, lines };
+}
+
+export function reportOverlaps(result, { threshold = DEFAULT_OVERLAP_THRESHOLD } = {}) {
+  const overlaps = (result.triggerOverlaps || []).filter(
+    (ov) => !isRuleIgnored(ov.a, 'trigger-overlap', result.options) && !isRuleIgnored(ov.b, 'trigger-overlap', result.options),
+  );
+  const lines = [`overlaps: ${overlaps.length} pair(s) (threshold: ${Math.round(threshold * 100)}%)`];
+  for (const ov of overlaps) {
+    const pctText = `${Math.round(ov.similarity * 100)}%`;
+    lines.push(`  ${pctText.padStart(4)}  ${ov.a} <-> ${ov.b}  (shared: ${ov.shared.join(', ')})`);
+  }
+  if (!overlaps.length) {
+    lines.push('  no overlapping skill descriptions found');
+  }
+  return { count: overlaps.length, threshold, overlaps, lines };
 }
 
 export function buildMatrix(result) {
@@ -1740,6 +2179,33 @@ function classifyLint(result) {
   return { lintErrors: [], lintWarnings: active };
 }
 
+export function computeHealthScore({
+  invalid = 0,
+  broken = 0,
+  missing = 0,
+  drift = 0,
+  securityErrors = 0,
+  securityWarnings = 0,
+  lintErrors = 0,
+  lintWarnings = 0,
+  budgetExceeded = false,
+} = {}) {
+  const penalty =
+    invalid * 15 +
+    broken * 10 +
+    missing * 8 +
+    drift * 8 +
+    securityErrors * 20 +
+    lintErrors * 5 +
+    (budgetExceeded ? 10 : 0) +
+    Math.min(25, securityWarnings * 5) +
+    Math.min(20, lintWarnings * 2);
+  const score = Math.max(0, Math.min(100, 100 - penalty));
+  const grade =
+    score >= 90 ? 'A' : score >= 80 ? 'B' : score >= 70 ? 'C' : score >= 60 ? 'D' : 'F';
+  return { score, grade };
+}
+
 function summarizeIssues(result) {
   const invalid = result.invalid.filter((s) => !s.ignored);
   const missing = (result.missing || []).filter((m) => !m.ignored);
@@ -1749,7 +2215,18 @@ function summarizeIssues(result) {
   let count =
     invalid.length + result.broken.length + missing.length + drift.length + securityErrors.length + lintErrors.length;
   if (result.budget?.exceeded) count++;
-  return { invalid, missing, drift, securityErrors, securityWarnings, lintErrors, lintWarnings, count };
+  const { score, grade } = computeHealthScore({
+    invalid: invalid.length,
+    broken: result.broken.length,
+    missing: missing.length,
+    drift: drift.length,
+    securityErrors: securityErrors.length,
+    securityWarnings: securityWarnings.length,
+    lintErrors: lintErrors.length,
+    lintWarnings: lintWarnings.length,
+    budgetExceeded: Boolean(result.budget?.exceeded),
+  });
+  return { invalid, missing, drift, securityErrors, securityWarnings, lintErrors, lintWarnings, count, score, grade };
 }
 
 function toRepoRelPath(absPath, project) {
@@ -1894,7 +2371,8 @@ export function formatGitHubSummary(result, problemCount, warningCount) {
       ? `exceeded (${result.budget.tokens} / ${result.budget.limit})`
       : `within limit (${result.budget.tokens} / ${result.budget.limit})`;
 
-  const { invalid, missing, drift, securityErrors, securityWarnings, lintErrors, lintWarnings } = summarizeIssues(result);
+  const { invalid, missing, drift, securityErrors, securityWarnings, lintErrors, lintWarnings, score, grade } =
+    summarizeIssues(result);
   const totalWarnings = warningCount ?? securityWarnings.length;
   const lintWarningCount = lintWarnings.length;
 
@@ -1907,6 +2385,7 @@ export function formatGitHubSummary(result, problemCount, warningCount) {
     '',
     '| Metric | Value |',
     '|---|---|',
+    `| Health Score | ${score}/100 (${grade}) |`,
     `| Harness | \`${catalog.harness || 'command-code'}\` |`,
     `| Skills Loaded | ${catalog.count} |`,
     `| Metadata Tokens | ~${catalog.tokens} (${pct(catalog.tokens, window)} of ${windowLabel}) |`,
@@ -2036,7 +2515,7 @@ function report(result) {
   const lines = [];
   const scanned = result.scanned.filter((r) => r.exists);
   const absent = result.scanned.length - scanned.length;
-  const { invalid, missing, drift, securityErrors, securityWarnings, lintErrors, lintWarnings, count } =
+  const { invalid, missing, drift, securityErrors, securityWarnings, lintErrors, lintWarnings, count, score, grade } =
     summarizeIssues(result);
   const identical = result.duplicates.filter((d) => d.status === 'identical');
   const linked = result.duplicates.filter((d) => d.status === 'linked');
@@ -2185,9 +2664,9 @@ function report(result) {
 
   lines.push('');
   if (!count) {
-    lines.push('skills-doctor: no problems found');
+    lines.push(`skills-doctor: no problems found | score: ${score}/100 (grade ${grade})`);
   } else {
-    lines.push(`skills-doctor: ${count} problem(s)`);
+    lines.push(`skills-doctor: ${count} problem(s) | score: ${score}/100 (grade ${grade})`);
     for (const issue of issues) lines.push(`  ${issue}`);
   }
 
@@ -2229,6 +2708,8 @@ function help() {
     '       skills-doctor search [query] [options]',
     '       skills-doctor list [query] [options]',
     '       skills-doctor matrix [options]',
+    '       skills-doctor overlaps [options]',
+    '       skills-doctor rules [options]',
     '       skills-doctor link <skill> --to <harness|dir> [options]',
     '       skills-doctor init [name] [options]',
     '',
@@ -2248,6 +2729,7 @@ function help() {
     '  --top <n>               display top N skills by token cost',
     '  --by <metric>           metric to sort top skills by: catalog (default) or payload',
     '  --max-lines <n>         line limit before bloat lint warning (default: 500)',
+    '  --overlap-threshold <n> description overlap threshold 0-1 (default: 0.5)',
     '  --strict                fail with exit code 1 on quality lint warnings (bloat, orphan, non-executable)',
     '  --no-lint               skip quality lint checks',
     '  --security              fail on security warnings (e.g. curl | sh) in addition to high-severity risks',
@@ -2330,6 +2812,12 @@ export function loadConfig(project) {
       return { error: 'invalid .skills-doctor.json: "maxLines" must be a positive integer' };
     }
     cfg.maxLines = raw.maxLines;
+  }
+  if (raw.overlapThreshold !== undefined) {
+    if (typeof raw.overlapThreshold !== 'number' || isNaN(raw.overlapThreshold) || raw.overlapThreshold <= 0 || raw.overlapThreshold > 1) {
+      return { error: 'invalid .skills-doctor.json: "overlapThreshold" must be a number in (0, 1]' };
+    }
+    cfg.overlapThreshold = raw.overlapThreshold;
   }
   if (raw.by !== undefined) {
     if (raw.by !== 'catalog' && raw.by !== 'payload') {
@@ -2438,6 +2926,12 @@ function parseArgs(argv) {
     else if (arg === 'matrix' && !options.command) {
       options.command = 'matrix';
     }
+    else if (arg === 'overlaps' && !options.command) {
+      options.command = 'overlaps';
+    }
+    else if (arg === 'rules' && !options.command) {
+      options.command = 'rules';
+    }
     else if (arg === 'init' && !options.command) {
       options.command = 'init';
       const next = argv[i + 1];
@@ -2519,6 +3013,16 @@ function parseArgs(argv) {
       options.maxLines = res.val;
       i++;
     }
+    else if (arg === '--overlap-threshold') {
+      const res = nextVal(i, '--overlap-threshold');
+      if (res.error) return res;
+      const num = Number(res.val);
+      if (isNaN(num) || num <= 0 || num > 1) {
+        return { error: `invalid --overlap-threshold value: ${res.val} (expected number in (0, 1])` };
+      }
+      options.overlapThreshold = num;
+      i++;
+    }
     else if (arg === '--by') {
       const res = nextVal(i, '--by');
       if (res.error) return res;
@@ -2571,6 +3075,7 @@ function mergeOptions(config, cli) {
     window: cli.window ?? config.window,
     top: cli.top ?? config.top,
     maxLines: cli.maxLines ?? config.maxLines,
+    overlapThreshold: cli.overlapThreshold ?? config.overlapThreshold,
     by: cli.by ?? config.by,
     harness: cli.harness ?? config.harness,
     security: cli.security !== undefined ? cli.security : config.security,
@@ -2584,7 +3089,7 @@ function mergeOptions(config, cli) {
   };
 }
 
-function writeGitHubFiles(result, problemCount, warningCount, lintWarningCount = 0) {
+function writeGitHubFiles(result, problemCount, warningCount, lintWarningCount = 0, score = 100, grade = 'A') {
   const catalog = result.catalog || result.cmd;
   if (process.env.GITHUB_STEP_SUMMARY) {
     try {
@@ -2599,6 +3104,8 @@ function writeGitHubFiles(result, problemCount, warningCount, lintWarningCount =
       `payload-tokens=${catalog.payloadTokens}`,
       `security-warnings=${warningCount}`,
       `lint-warnings=${lintWarningCount}`,
+      `health-score=${score}`,
+      `health-grade=${grade}`,
     ].join('\n');
     try {
       appendFileSync(process.env.GITHUB_OUTPUT, `${outLines}\n`);
@@ -2628,6 +3135,13 @@ function main(argv) {
     return 2;
   }
   const options = mergeOptions(config, cliOptions);
+
+  if (options.command === 'rules') {
+    const out = listRules();
+    if (options.json) console.log(JSON.stringify(out, null, 2));
+    else console.log(out.lines.join('\n'));
+    return 0;
+  }
 
   if (options.command === 'init') {
     const out = initTarget({
@@ -2673,6 +3187,13 @@ function main(argv) {
     return 0;
   }
 
+  if (options.command === 'overlaps') {
+    const out = reportOverlaps(result, { threshold: options.overlapThreshold ?? DEFAULT_OVERLAP_THRESHOLD });
+    if (options.json) console.log(JSON.stringify(out, null, 2));
+    else console.log(out.lines.join('\n'));
+    return options.strict && out.count > 0 ? 1 : 0;
+  }
+
   if (options.command === 'link') {
     const out = linkSkill(result, options.targetSkill, {
       to: options.to,
@@ -2687,19 +3208,19 @@ function main(argv) {
     return out.ok ? 0 : 1;
   }
 
-  const { count, securityWarnings, lintWarnings } = summarizeIssues(result);
+  const { count, securityWarnings, lintWarnings, score, grade } = summarizeIssues(result);
   const warningCount = securityWarnings.length;
   const lintWarningCount = lintWarnings.length;
 
   if (options.format === 'json') {
-    console.log(JSON.stringify({ ...result, problemCount: count, warningCount, lintWarningCount }, null, 2));
+    console.log(JSON.stringify({ ...result, problemCount: count, warningCount, lintWarningCount, score, grade }, null, 2));
   } else if (options.format === 'sarif') {
     console.log(JSON.stringify(formatSarif(result), null, 2));
   } else if (options.format === 'github') {
     console.log(report(result).text);
     const annotations = formatGitHubAnnotations(result);
     if (annotations.length) console.log(annotations.join('\n'));
-    writeGitHubFiles(result, count, warningCount, lintWarningCount);
+    writeGitHubFiles(result, count, warningCount, lintWarningCount, score, grade);
   } else {
     console.log(report(result).text);
   }

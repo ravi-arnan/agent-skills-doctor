@@ -21,6 +21,8 @@ import {
   audit,
   buildMatrix,
   checkSkillDir,
+  computeHealthScore,
+  detectTriggerOverlaps,
   diffSkill,
   findMissingReferences,
   formatGitHubAnnotations,
@@ -31,8 +33,11 @@ import {
   inspectSkill,
   linkSkill,
   lintSkill,
+  listRules,
   loadConfig,
   parseFrontmatter,
+  parseFrontmatterFields,
+  reportOverlaps,
   scanSkillSecurity,
   searchSkills,
   validate,
@@ -820,6 +825,8 @@ test('--format github writes annotations, GITHUB_STEP_SUMMARY, GITHUB_OUTPUT, an
     assert.match(ghOutput, /problem-count=1/);
     assert.match(ghOutput, /skills-count=2/);
     assert.match(ghOutput, /security-warnings=1/);
+    assert.match(ghOutput, /health-score=/);
+    assert.match(ghOutput, /health-grade=/);
 
     // Direct exported helpers sanity check
     const auditRes = audit({ project: root, includeGlobal: false });
@@ -827,13 +834,13 @@ test('--format github writes annotations, GITHUB_STEP_SUMMARY, GITHUB_OUTPUT, an
     assert.match(formatGitHubSummary(auditRes, 1, 1), /Status: \*\*Failed\*\*/);
 
     // --version and -v
-    assert.equal(getVersion(), '1.8.0');
+    assert.equal(getVersion(), '1.9.0');
     const ver1 = spawnSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
     assert.equal(ver1.status, 0);
-    assert.equal(ver1.stdout.trim(), '1.8.0');
+    assert.equal(ver1.stdout.trim(), '1.9.0');
     const ver2 = spawnSync(process.execPath, [CLI_PATH, '-v'], { encoding: 'utf8' });
     assert.equal(ver2.status, 0);
-    assert.equal(ver2.stdout.trim(), '1.8.0');
+    assert.equal(ver2.stdout.trim(), '1.9.0');
 
     // Invalid format & conflicting flags -> exit 2
     const badFmt = spawnSync(process.execPath, [CLI_PATH, '--format', 'xml'], { encoding: 'utf8' });
@@ -1087,6 +1094,316 @@ test('check, search, matrix, link, init subcommands and --format sarif work end-
     assert.equal(sarif.version, '2.1.0');
     assert.equal(sarif.runs[0].tool.driver.name, 'agent-skills-doctor');
     assert.ok(sarif.runs[0].results.some((r) => r.ruleId === 'invalid-skill'));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('v1.9.0 security rules detect hardcoded secrets, destructive commands, sensitive reads, and unconstrained allowed-tools', () => {
+  const fakeGh = ['ghp', '_'].join('') + 'A'.repeat(32);
+  const fakePem = ['-----BEGIN ', 'PRIVATE KEY-----'].join('');
+  const files = new Map([
+    ['SKILL.md', Buffer.from(`---\nname: risky\ndescription: risky test skill\n---\n${fakePem}\n`)],
+    ['scripts/deploy.sh', Buffer.from(`TOKEN=${fakeGh}\nrm -rf /\ncat ~/.ssh/id_rsa\n`)],
+  ]);
+  const findings = scanSkillSecurity(files, '/tmp/sec-v19');
+  const rules = new Set(findings.map((f) => f.rule));
+  assert.ok(rules.has('hardcoded-secret'));
+  assert.ok(rules.has('destructive-command'));
+  assert.ok(rules.has('sensitive-read'));
+
+  // Placeholders and public SSH keys should not trigger false positives
+  const safeFiles = new Map([
+    [
+      'SKILL.md',
+      Buffer.from(
+        '---\nname: safe\ndescription: safe docs skill\n---\ncat .env.example\nrm -rf <target>\ncat ~/.ssh/id_ed25519.pub\n',
+      ),
+    ],
+  ]);
+  assert.deepEqual(scanSkillSecurity(safeFiles, '/tmp/sec-safe'), []);
+
+  // Unconstrained allowed-tools wildcard in frontmatter
+  const root = mkdtempSync(join(tmpdir(), 'skills-doctor-tools-'));
+  try {
+    const dir = join(root, '.claude/skills/wild');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, 'SKILL.md'),
+      '---\nname: wild\ndescription: skill granting unconstrained bash wildcard tools\nallowed-tools: Bash(*) Read\n---\nbody\n',
+    );
+    const res = audit({ project: root, includeGlobal: false });
+    assert.ok(res.security.some((f) => f.rule === 'unconstrained-tools' && f.severity === 'warn'));
+    const strictRes = spawnSync(
+      process.execPath,
+      [CLI_PATH, '--project', root, '--no-global', '--security'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(strictRes.status, 1);
+    assert.match(strictRes.stdout, /unconstrained-tools/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('v1.9.0 parses and validates optional agentskills.io frontmatter fields and flags unknown keys', () => {
+  const validMd = [
+    '---',
+    'name: spec-skill',
+    'description: follows the full agentskills specification cleanly',
+    'license: MIT',
+    'compatibility: Requires Node.js 20+ and git',
+    'metadata:',
+    '  author: ravi',
+    '  version: "1.9.0"',
+    'allowed-tools:',
+    '  - Read',
+    '  - Bash(git:*)',
+    '---',
+    'body',
+  ].join('\n');
+  const parsed = parseFrontmatterFields(validMd);
+  assert.equal(parsed.name, 'spec-skill');
+  assert.equal(parsed.fields.license.value, 'MIT');
+  assert.equal(parsed.fields.metadata.isMap, true);
+  assert.deepEqual(parsed.fields.metadata.value, { author: 'ravi', version: '1.9.0' });
+  assert.deepEqual(parsed.fields['allowed-tools'].value, ['Read', 'Bash(git:*)']);
+  assert.deepEqual(validate(parsed.name, 'spec-skill', parsed.description, { fields: parsed.fields }), []);
+
+  const invalidMd = [
+    '---',
+    'name: bad-spec',
+    'description: invalid optional fields for testing validation',
+    `compatibility: ${'x'.repeat(501)}`,
+    'metadata: not-a-map',
+    'license:',
+    'allowed-tools: []',
+    'weird-custom-key: foo',
+    '---',
+    'body',
+  ].join('\n');
+  const badParsed = parseFrontmatterFields(invalidMd);
+  const probs = validate(badParsed.name, 'bad-spec', badParsed.description, { fields: badParsed.fields });
+  assert.ok(probs.some((p) => p.includes('compatibility is longer than 500')));
+  assert.ok(probs.some((p) => p.includes('metadata must be a key-value mapping')));
+  assert.ok(probs.some((p) => p.includes('license must be a non-empty string')));
+  assert.ok(probs.some((p) => p.includes('allowed-tools must be a non-empty string or list')));
+
+  const lintFindings = lintSkill({
+    dir: '/tmp/bad-spec',
+    description: badParsed.description,
+    text: invalidMd,
+    frontmatter: badParsed,
+  });
+  assert.ok(lintFindings.some((f) => f.rule === 'unknown-frontmatter-field' && f.message.includes('weird-custom-key')));
+
+  // Nested metadata (used by Hermes/OpenClaw) is a lint warning, not a hard invalid error
+  const hermesMd = [
+    '---',
+    'name: hermes-skill',
+    'description: manages notes cleanly across macos environments',
+    'platforms: [macos]',
+    'metadata:',
+    '  hermes:',
+    '    tags: [notes, macos]',
+    '---',
+    'body',
+  ].join('\n');
+  const hermesParsed = parseFrontmatterFields(hermesMd);
+  assert.equal(hermesParsed.fields.metadata.isMap, true);
+  assert.equal(hermesParsed.fields.metadata.nestedNonString, true);
+  assert.deepEqual(validate(hermesParsed.name, 'hermes-skill', hermesParsed.description, { fields: hermesParsed.fields }), []);
+  const hermesLint = lintSkill({
+    dir: '/tmp/hermes-skill',
+    description: hermesParsed.description,
+    text: hermesMd,
+    frontmatter: hermesParsed,
+  });
+  assert.ok(hermesLint.some((f) => f.rule === 'metadata-nested-value'));
+  assert.ok(!hermesLint.some((f) => f.rule === 'unknown-frontmatter-field'));
+});
+
+test('v1.9.0 detects windows-path, nested-reference, trigger-overlap, and preserves line numbers', () => {
+  const md = [
+    '---',
+    'name: paths-test',
+    'description: checks windows paths and nested references cleanly',
+    '---',
+    '',
+    '```bash',
+    'echo `scripts\\ignored.sh`',
+    '```',
+    '',
+    'See `scripts\\win-run.sh` and [deep](references/sub/guide.md).',
+  ].join('\n');
+  const findings = lintSkill({
+    dir: '/tmp/paths-test',
+    description: 'checks windows paths and nested references cleanly',
+    text: md,
+  });
+  const win = findings.find((f) => f.rule === 'windows-path');
+  const nested = findings.find((f) => f.rule === 'nested-reference');
+  assert.ok(win);
+  assert.equal(win.line, 10);
+  assert.ok(nested);
+  assert.equal(nested.line, 10);
+
+  // Trigger overlap detection
+  const overlaps = detectTriggerOverlaps([
+    {
+      name: 'k8s-deploy',
+      description: 'deploy kubernetes manifests helm charts production clusters rollback',
+      dir: '/tmp/k8s-deploy',
+      root: '.claude/skills',
+      path: '/tmp/k8s-deploy/SKILL.md',
+    },
+    {
+      name: 'helm-deploy',
+      description: 'deploy kubernetes manifests helm charts production clusters',
+      dir: '/tmp/helm-deploy',
+      root: '.claude/skills',
+      path: '/tmp/helm-deploy/SKILL.md',
+    },
+    {
+      name: 'sql-tuning',
+      description: 'optimize postgresql indexes query plans vacuum autovacuum latency',
+      dir: '/tmp/sql-tuning',
+      root: '.claude/skills',
+      path: '/tmp/sql-tuning/SKILL.md',
+    },
+  ]);
+  assert.equal(overlaps.length, 1);
+  assert.equal(overlaps[0].a, 'helm-deploy');
+  assert.equal(overlaps[0].b, 'k8s-deploy');
+
+  // Verify audit() deduplicates identical skill copies across roots (no self-overlap)
+  const root = mkdtempSync(join(tmpdir(), 'skills-doctor-overlap-'));
+  try {
+    skill(
+      join(root, '.claude/skills/k8s-deploy'),
+      'k8s-deploy',
+      'deploy kubernetes manifests helm charts production clusters rollback',
+    );
+    skill(
+      join(root, '.agents/skills/k8s-deploy'),
+      'k8s-deploy',
+      'deploy kubernetes manifests helm charts production clusters rollback',
+    );
+    skill(
+      join(root, '.claude/skills/helm-deploy'),
+      'helm-deploy',
+      'deploy kubernetes manifests helm charts production clusters',
+    );
+    const res = audit({ project: root, includeGlobal: false });
+    assert.equal(res.triggerOverlaps.length, 1);
+    assert.ok(res.lint.some((f) => f.rule === 'trigger-overlap'));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('v1.9.0 computes health score and grade across text, json, check, inspect, and github summary', () => {
+  assert.deepEqual(computeHealthScore({}), { score: 100, grade: 'A' });
+  assert.deepEqual(computeHealthScore({ invalid: 1 }), { score: 85, grade: 'B' });
+  assert.deepEqual(computeHealthScore({ securityErrors: 1, invalid: 1 }), { score: 65, grade: 'D' });
+  assert.deepEqual(computeHealthScore({ securityErrors: 3 }), { score: 40, grade: 'F' });
+
+  const root = mkdtempSync(join(tmpdir(), 'skills-doctor-score-'));
+  try {
+    skill(join(root, '.claude/skills/clean-one'), 'clean-one', 'clean skill with clear trigger phrasing');
+    const jsonRun = spawnSync(
+      process.execPath,
+      [CLI_PATH, '--project', root, '--no-global', '--format', 'json'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(jsonRun.status, 0);
+    const parsed = JSON.parse(jsonRun.stdout);
+    assert.equal(parsed.score, 100);
+    assert.equal(parsed.grade, 'A');
+
+    const textRun = spawnSync(
+      process.execPath,
+      [CLI_PATH, '--project', root, '--no-global'],
+      { encoding: 'utf8' },
+    );
+    assert.match(textRun.stdout, /score: 100\/100 \(grade A\)/);
+
+    const checkRes = checkSkillDir(join(root, '.claude/skills/clean-one'), { project: root });
+    assert.equal(checkRes.score, 100);
+    assert.equal(checkRes.grade, 'A');
+
+    const inspectRes = inspectSkill(audit({ project: root, includeGlobal: false }), 'clean-one');
+    assert.equal(inspectRes.copies[0].score, 100);
+    assert.equal(inspectRes.copies[0].grade, 'A');
+    assert.match(inspectRes.lines.join('\n'), /score: 100\/100 \(A\)/);
+
+    const ghSummary = formatGitHubSummary(parsed, 0, 0);
+    assert.match(ghSummary, /\| Health Score \| 100\/100 \(A\) \|/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('overlaps and rules subcommands and --overlap-threshold work end-to-end', () => {
+  const rulesRes = listRules();
+  assert.ok(rulesRes.rules.some((r) => r.id === 'hardcoded-secret' && r.category === 'security'));
+  assert.ok(rulesRes.rules.some((r) => r.id === 'trigger-overlap' && r.category === 'lint'));
+  assert.ok(rulesRes.rules.some((r) => r.id === 'unconstrained-tools' && r.category === 'security'));
+
+  const rulesCli = spawnSync(process.execPath, [CLI_PATH, 'rules', '--json'], { encoding: 'utf8' });
+  assert.equal(rulesCli.status, 0);
+  const rulesJson = JSON.parse(rulesCli.stdout);
+  assert.equal(rulesJson.rules.length, rulesRes.rules.length);
+
+  const root = mkdtempSync(join(tmpdir(), 'skills-doctor-overlaps-cmd-'));
+  try {
+    skill(
+      join(root, '.claude/skills/k8s-deploy'),
+      'k8s-deploy',
+      'deploy kubernetes manifests helm charts production clusters rollback',
+    );
+    skill(
+      join(root, '.claude/skills/helm-deploy'),
+      'helm-deploy',
+      'deploy kubernetes manifests helm charts production clusters',
+    );
+
+    const ovRun = spawnSync(
+      process.execPath,
+      [CLI_PATH, 'overlaps', '--project', root, '--no-global'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(ovRun.status, 0);
+    assert.match(ovRun.stdout, /helm-deploy <-> k8s-deploy/);
+
+    const ovStrict = spawnSync(
+      process.execPath,
+      [CLI_PATH, 'overlaps', '--project', root, '--no-global', '--strict'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(ovStrict.status, 1);
+
+    const ovHigh = spawnSync(
+      process.execPath,
+      [CLI_PATH, 'overlaps', '--project', root, '--no-global', '--overlap-threshold', '0.95', '--json'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(ovHigh.status, 0);
+    assert.equal(JSON.parse(ovHigh.stdout).count, 0);
+
+    // Invalid overlap threshold -> exit 2
+    const badCli = spawnSync(
+      process.execPath,
+      [CLI_PATH, 'overlaps', '--overlap-threshold', '1.5'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(badCli.status, 2);
+
+    writeFileSync(join(root, '.skills-doctor.json'), JSON.stringify({ overlapThreshold: 0 }));
+    assert.ok(loadConfig(root).error);
+    writeFileSync(join(root, '.skills-doctor.json'), JSON.stringify({ overlapThreshold: 0.7 }));
+    assert.equal(loadConfig(root).overlapThreshold, 0.7);
+    assert.equal(reportOverlaps(audit({ project: root, includeGlobal: false, overlapThreshold: 0.7 })).count, 1);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

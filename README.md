@@ -101,6 +101,8 @@ npx agent-skills-doctor inspect frontend-audit
 npx agent-skills-doctor diff frontend-audit
 npx agent-skills-doctor search cloudflare
 npx agent-skills-doctor matrix
+npx agent-skills-doctor overlaps
+npx agent-skills-doctor rules
 ```
 
 **4. Scaffold a skill and auto-repair safe issues**
@@ -120,10 +122,11 @@ npx agent-skills-doctor --security
 
 ## What it checks
 
-- **Invalid Skills**: Flags skills skipped by harnesses due to invalid frontmatter, mismatched directory names, missing descriptions, or invalid characters.
+- **Invalid Skills**: Flags skills skipped by harnesses due to invalid frontmatter, mismatched directory names, missing descriptions, invalid characters, or malformed optional `agentskills.io` fields (`compatibility` >500 chars, non-map `metadata`, invalid `license`/`allowed-tools`).
 - **Missing Assets & Scripts**: Detects referenced companion scripts (e.g. `scripts/run.sh`) or relative markdown links pointing to files missing on disk.
-- **Quality & Progressive Disclosure Lint**: Flags bloated `SKILL.md` files (>500 lines), short descriptions (<12 chars), orphaned companion files in `scripts/`/`references/`, and shell scripts with shebangs missing `+x` permissions (`--strict` fails on warnings too; `--fix` repairs permissions).
-- **Security & Risk Audit**: Scans `SKILL.md` and companion scripts for hidden/bidi Unicode control characters, prompt-override instructions, obfuscated `base64 | sh` execution, credential exfiltration, and `curl | sh` pipes (`--security` fails on warnings too).
+- **Quality & Progressive Disclosure Lint**: Flags bloated `SKILL.md` files (>500 lines), short descriptions (<12 chars), orphaned companion files in `scripts/`/`references/`, shell scripts with shebangs missing `+x` permissions, Windows backslash paths (`windows-path`), deeply nested `references/` links (`nested-reference`), unknown non-portable frontmatter fields (`unknown-frontmatter-field`), and overlapping descriptions across skills (`trigger-overlap`) (`--strict` fails on warnings too; `--fix` repairs permissions).
+- **Security & Risk Audit**: Scans `SKILL.md`, frontmatter, and companion scripts for hidden/bidi Unicode control characters, prompt-override instructions, obfuscated `base64 | sh` execution, hardcoded secrets/API keys/private keys (`hardcoded-secret`), credential exfiltration, destructive system commands (`destructive-command`), direct reads of sensitive files (`sensitive-read`), unconstrained wildcard `allowed-tools` (`unconstrained-tools`), and `curl | sh` pipes (`--security` fails on warnings too).
+- **Health Score & Grade**: Computes a deterministic 0-100 health score and A-F grade per audit, per `check`, per `inspect` copy, and in JSON/GitHub Action outputs.
 - **Dangling Symlinks**: Finds symlinks pointing to non-existent targets.
 - **Skill Drift**: Detects skills with identical names but different content (SHA-256 hash comparison across agent directories).
 - **Shadowed Skills**: Identifies duplicate skills across project and global roots where higher-precedence roots override lower-precedence ones.
@@ -169,6 +172,8 @@ usage: skills-doctor [options]
        skills-doctor search [query] [options]
        skills-doctor list [query] [options]
        skills-doctor matrix [options]
+       skills-doctor overlaps [options]
+       skills-doctor rules [options]
        skills-doctor link <skill> --to <harness|dir> [options]
        skills-doctor init [name] [options]
 
@@ -188,6 +193,7 @@ Options:
   --top <n>               display top N skills by token cost
   --by <metric>           metric to sort top skills by: catalog (default) or payload
   --max-lines <n>         line limit before bloat lint warning (default: 500)
+  --overlap-threshold <n> description overlap threshold 0-1 (default: 0.5)
   --strict                fail with exit code 1 on quality lint warnings (bloat, orphan, non-executable)
   --no-lint               skip quality lint checks
   --security              fail on security warnings (e.g. curl | sh) in addition to high-severity risks
@@ -237,7 +243,7 @@ You can persist project defaults in a `.skills-doctor.json` file at the project 
 
 ## CI / GitHub Action Integration
 
-You can use `agent-skills-doctor` directly as a GitHub Action in your workflows. By default (`format: github`), it emits inline PR annotations (`::error` / `::warning`), writes a Markdown summary table to `$GITHUB_STEP_SUMMARY`, and exposes step outputs (`problem-count`, `skills-count`, `metadata-tokens`, `payload-tokens`, `security-warnings`):
+You can use `agent-skills-doctor` directly as a GitHub Action in your workflows. By default (`format: github`), it emits inline PR annotations (`::error` / `::warning`), writes a Markdown summary table to `$GITHUB_STEP_SUMMARY`, and exposes step outputs (`problem-count`, `skills-count`, `metadata-tokens`, `payload-tokens`, `security-warnings`, `lint-warnings`, `health-score`, `health-grade`):
 
 ```yaml
 # .github/workflows/skills-doctor.yml
