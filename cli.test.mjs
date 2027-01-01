@@ -835,13 +835,13 @@ test('--format github writes annotations, GITHUB_STEP_SUMMARY, GITHUB_OUTPUT, an
     assert.match(formatGitHubSummary(auditRes, 1, 1), /Status: \*\*Failed\*\*/);
 
     // --version and -v
-    assert.equal(getVersion(), '1.10.1');
+    assert.equal(getVersion(), '1.11.0');
     const ver1 = spawnSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
     assert.equal(ver1.status, 0);
-    assert.equal(ver1.stdout.trim(), '1.10.1');
+    assert.equal(ver1.stdout.trim(), '1.11.0');
     const ver2 = spawnSync(process.execPath, [CLI_PATH, '-v'], { encoding: 'utf8' });
     assert.equal(ver2.status, 0);
-    assert.equal(ver2.stdout.trim(), '1.10.1');
+    assert.equal(ver2.stdout.trim(), '1.11.0');
 
     // Invalid format & conflicting flags -> exit 2
     const badFmt = spawnSync(process.execPath, [CLI_PATH, '--format', 'xml'], { encoding: 'utf8' });
