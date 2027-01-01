@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
+  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -1517,6 +1518,288 @@ test('v1.10.0 prints by-rule breakdown summary when more than 5 lint warnings ex
     assert.equal(run.status, 0);
     assert.match(run.stdout, /lint warnings: 6 quality warning\(s\)/);
     assert.match(run.stdout, /by rule: weak-description \(6\)/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('v1.11.0 supports inline suppression comments and labels docs vs script context', () => {
+  const root = mkdtempSync(join(tmpdir(), 'skills-doctor-v111-inline-'));
+  try {
+    const dirA = join(root, '.claude/skills/doc-install');
+    mkdirSync(join(dirA, 'scripts'), { recursive: true });
+    writeFileSync(
+      join(dirA, 'SKILL.md'),
+      [
+        '---',
+        'name: doc-install',
+        'description: Installs a CLI tool from documented upstream instructions.',
+        '---',
+        '# doc-install',
+        '',
+        '<!-- skills-doctor-ignore-next-line: pipe-to-shell -->',
+        'curl -fsSL https://get.acme.dev/install.sh | sh',
+        '',
+        'See `scripts/run.sh` to execute.',
+      ].join('\n'),
+    );
+    writeFileSync(
+      join(dirA, 'scripts/run.sh'),
+      ['#!/bin/sh', 'curl -fsSL https://get.acme.dev/run.sh | sh'].join('\n'),
+    );
+    chmodSync(join(dirA, 'scripts/run.sh'), 0o755);
+
+    const dirB = join(root, '.claude/skills/unflagged-doc');
+    skill(
+      dirB,
+      'unflagged-doc',
+      'Documents an upstream installer snippet without inline suppression.',
+    );
+    writeFileSync(
+      join(dirB, 'SKILL.md'),
+      readFileSync(join(dirB, 'SKILL.md'), 'utf8') + '\ncurl -fsSL https://get.acme.dev/i.sh | sh\n',
+    );
+
+    const dirC = join(root, '.claude/skills/hidden-check');
+    mkdirSync(dirC, { recursive: true });
+    writeFileSync(
+      join(dirC, 'SKILL.md'),
+      [
+        '---',
+        'name: hidden-check',
+        'description: Ensures hidden unicode cannot be suppressed inline.',
+        '---',
+        '<!-- skills-doctor-ignore-file: hidden-unicode, * -->',
+        'hello\u200Bworld',
+      ].join('\n'),
+    );
+
+    const run = spawnSync(
+      process.execPath,
+      [CLI_PATH, '--project', root, '--no-global', '--json'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(run.status, 1);
+    const data = JSON.parse(run.stdout);
+    const docFinding = data.security.find((f) => f.name === 'doc-install' && f.relFile === 'SKILL.md');
+    assert.equal(docFinding.suppressedBy, 'inline');
+    assert.equal(docFinding.ignored, true);
+    assert.equal(docFinding.context, 'docs');
+
+    const scriptFinding = data.security.find((f) => f.name === 'doc-install' && f.relFile === 'scripts/run.sh');
+    assert.equal(scriptFinding.ignored, false);
+    assert.equal(scriptFinding.context, 'script');
+
+    const unflagged = data.security.find((f) => f.name === 'unflagged-doc');
+    assert.equal(unflagged.context, 'docs');
+    assert.equal(unflagged.ignored, false);
+
+    const hidden = data.security.find((f) => f.name === 'hidden-check' && f.rule === 'hidden-unicode');
+    assert.ok(hidden);
+    assert.equal(hidden.ignored, false);
+    assert.ok(data.inlineSuppressedCount >= 1);
+
+    const txt = spawnSync(process.execPath, [CLI_PATH, '--project', root, '--no-global'], { encoding: 'utf8' });
+    assert.match(txt.stdout, /\[pipe-to-shell\] \(docs\)/);
+    assert.match(txt.stdout, /inline suppressed:/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('v1.11.0 filters with --rule and --skill and supports scoped --sync --mode copy', () => {
+  const root = mkdtempSync(join(tmpdir(), 'skills-doctor-v111-filter-'));
+  try {
+    skill(join(root, '.claude/skills/alpha'), 'alpha', 'too short');
+    skill(join(root, '.claude/skills/beta'), 'beta', 'Valid beta description for filtering tests.');
+    skill(join(root, '.cursor/skills/alpha'), 'alpha', 'Updated longer alpha description for sync.');
+    skill(join(root, '.cursor/skills/beta'), 'beta', 'Updated beta description for sync test.');
+
+    const byRule = spawnSync(
+      process.execPath,
+      [CLI_PATH, '--project', root, '--no-global', '--rule', 'weak-description', '--json'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(byRule.status, 0);
+    const parsedRule = JSON.parse(byRule.stdout);
+    assert.equal(parsedRule.lint.length, 1);
+    assert.equal(parsedRule.lint[0].rule, 'weak-description');
+    assert.equal(parsedRule.duplicates.length, 0);
+
+    const bySkill = spawnSync(
+      process.execPath,
+      [CLI_PATH, '--project', root, '--no-global', '--skill', 'beta', '--sync', '--mode', 'copy', '--json'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(bySkill.status, 0);
+    const parsedSync = JSON.parse(bySkill.stdout);
+    assert.equal(parsedSync.syncs.length, 1);
+    assert.equal(parsedSync.syncs[0].name, 'beta');
+    assert.equal(parsedSync.syncs[0].action, 'copied');
+    assert.equal(lstatSync(join(root, '.claude/skills/beta')).isSymbolicLink(), false);
+    assert.equal(lstatSync(join(root, '.cursor/skills/beta')).isSymbolicLink(), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('v1.11.0 baseline mode suppresses known issues and fails only on new ones', () => {
+  const root = mkdtempSync(join(tmpdir(), 'skills-doctor-v111-baseline-'));
+  try {
+    skill(join(root, '.claude/skills/legacy'), 'legacy', 'short');
+    const baselinePath = join(root, '.skills-doctor.baseline.json');
+
+    const save = spawnSync(
+      process.execPath,
+      [CLI_PATH, '--project', root, '--no-global', '--strict', '--update-baseline'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(save.status, 0);
+    assert.ok(existsSync(baselinePath));
+
+    const cleanRun = spawnSync(
+      process.execPath,
+      [CLI_PATH, '--project', root, '--no-global', '--strict', '--baseline'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(cleanRun.status, 0);
+    assert.match(cleanRun.stdout, /baseline: 1 finding\(s\) suppressed/);
+
+    skill(join(root, '.claude/skills/brand-new'), 'brand-new', 'tiny');
+    const failRun = spawnSync(
+      process.execPath,
+      [CLI_PATH, '--project', root, '--no-global', '--strict', '--baseline'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(failRun.status, 1);
+    assert.match(failRun.stdout, /brand-new/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('v1.11.0 lock and verify detect modified, missing, and added skills', () => {
+  const root = mkdtempSync(join(tmpdir(), 'skills-doctor-v111-lock-'));
+  try {
+    const dir = join(root, '.claude/skills/safe-one');
+    skill(dir, 'safe-one', 'Original description stored in the lockfile.');
+    const lockPath = join(root, 'custom.lock.json');
+
+    const lock = spawnSync(
+      process.execPath,
+      [CLI_PATH, 'lock', '--project', root, '--no-global', '--out', lockPath],
+      { encoding: 'utf8' },
+    );
+    assert.equal(lock.status, 0);
+    assert.ok(existsSync(lockPath));
+
+    const okVerify = spawnSync(
+      process.execPath,
+      [CLI_PATH, 'verify', '--project', root, '--no-global', '--lock', lockPath],
+      { encoding: 'utf8' },
+    );
+    assert.equal(okVerify.status, 0);
+    assert.match(okVerify.stdout, /verify: clean/);
+
+    // Modify existing skill and add a new one
+    writeFileSync(join(dir, 'extra.txt'), 'tampered');
+    skill(join(root, '.claude/skills/extra-one'), 'extra-one', 'Newly added skill after lockfile snapshot.');
+
+    const failVerify = spawnSync(
+      process.execPath,
+      [CLI_PATH, 'verify', '--project', root, '--no-global', '--lock', lockPath, '--json'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(failVerify.status, 1);
+    const parsed = JSON.parse(failVerify.stdout);
+    assert.equal(parsed.modified.length, 1);
+    assert.equal(parsed.added.length, 1);
+    assert.equal(parsed.missing.length, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('v1.11.0 unlink, --format md, multi-path check, and windows-path auto-fix', () => {
+  const root = mkdtempSync(join(tmpdir(), 'skills-doctor-v111-misc-'));
+  try {
+    const src = join(root, '.agents/skills/win-skill');
+    mkdirSync(join(src, 'scripts'), { recursive: true });
+    writeFileSync(join(src, 'scripts/run.sh'), '#!/bin/sh\necho ok\n');
+    chmodSync(join(src, 'scripts/run.sh'), 0o755);
+    writeFileSync(
+      join(src, 'SKILL.md'),
+      [
+        '---',
+        'name: win-skill',
+        'description: Uses a backslash script path outside fences for testing auto-fix.',
+        '---',
+        'Run `scripts\\run.sh` to start.',
+        '```sh',
+        'echo `scripts\\keep.sh`',
+        '```',
+      ].join('\n'),
+    );
+
+    const okDir = join(root, '.agents/skills/ok-skill');
+    skill(okDir, 'ok-skill', 'Valid companion skill for multi-path check test.');
+
+    // Multi-path check + auto-fix windows-path
+    const checkRun = spawnSync(
+      process.execPath,
+      [CLI_PATH, 'check', src, okDir, '--fix', '--json'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(checkRun.status, 0);
+    const checked = JSON.parse(checkRun.stdout);
+    assert.equal(checked.count, 2);
+    assert.equal(checked.problemCount, 0);
+    const updatedMd = readFileSync(join(src, 'SKILL.md'), 'utf8');
+    assert.match(updatedMd, /`scripts\/run\.sh`/);
+    assert.match(updatedMd, /`scripts\\keep\.sh`/);
+
+    // Link then unlink
+    const linked = spawnSync(
+      process.execPath,
+      [CLI_PATH, 'link', 'ok-skill', '--to', 'cursor', '--project', root, '--no-global'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(linked.status, 0);
+    const dryUnlink = spawnSync(
+      process.execPath,
+      [CLI_PATH, 'unlink', 'ok-skill', '--from', 'cursor', '--dry-run', '--project', root, '--no-global'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(dryUnlink.status, 0);
+    assert.ok(existsSync(join(root, '.cursor/skills/ok-skill')));
+
+    const realUnlink = spawnSync(
+      process.execPath,
+      [CLI_PATH, 'unlink', 'ok-skill', '--from', 'cursor', '--project', root, '--no-global'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(realUnlink.status, 0);
+    assert.equal(existsSync(join(root, '.cursor/skills/ok-skill')), false);
+
+    // Refuse removing real dir without --force
+    const refuseDir = spawnSync(
+      process.execPath,
+      [CLI_PATH, 'unlink', 'ok-skill', '--from', 'agents', '--project', root, '--no-global'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(refuseDir.status, 1);
+    assert.match(refuseDir.stderr + refuseDir.stdout, /real directory/);
+
+    // Standalone markdown format
+    const md = spawnSync(
+      process.execPath,
+      [CLI_PATH, '--project', root, '--no-global', '--format', 'md'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(md.status, 0);
+    assert.match(md.stdout, /^## agent-skills-doctor/m);
+    assert.match(md.stdout, /\| Health Score \|/);
+    assert.doesNotMatch(md.stdout, /^::(?:error|warning)/m);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

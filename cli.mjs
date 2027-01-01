@@ -22,6 +22,7 @@ import { createHash } from 'node:crypto';
 import {
   appendFileSync,
   chmodSync,
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -39,7 +40,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 
-const FALLBACK_VERSION = '1.10.1';
+const FALLBACK_VERSION = '1.11.0';
 
 export function getVersion() {
   try {
@@ -350,12 +351,73 @@ function isScannableText(relFile, buf) {
   return buf.slice(0, 2).toString('utf8') === '#!';
 }
 
+const INLINE_IGNORE_FILE_RE = /(?:<!--|#|\/\/)\s*skills-doctor-ignore-file\s*:\s*([a-z0-9_.,\s*-]+?)(?:\s*-->)?$/i;
+const INLINE_IGNORE_NEXT_RE = /(?:<!--|#|\/\/)\s*skills-doctor-ignore-next-line\s*:\s*([a-z0-9_.,\s*-]+?)(?:\s*-->)?$/i;
+const INLINE_IGNORE_LINE_RE = /(?:<!--|#|\/\/)\s*skills-doctor-ignore\s*:\s*([a-z0-9_.,\s*-]+?)(?:\s*-->)?$/i;
+
+function parseRuleTokenList(raw) {
+  return new Set(
+    String(raw || '')
+      .split(/[,\s]+/)
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
+  );
+}
+
+export function parseInlineSuppressions(text) {
+  const fileRules = new Set();
+  const lineRules = new Map();
+  if (!text) return { fileRules, lineRules };
+  const addLineRules = (lineNum, set) => {
+    let target = lineRules.get(lineNum);
+    if (!target) {
+      target = new Set();
+      lineRules.set(lineNum, target);
+    }
+    for (const r of set) target.add(r);
+  };
+  const lines = String(text).replace(/^\uFEFF/, '').split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    const fm = INLINE_IGNORE_FILE_RE.exec(trimmed);
+    if (fm) {
+      for (const r of parseRuleTokenList(fm[1])) fileRules.add(r);
+      continue;
+    }
+    const nm = INLINE_IGNORE_NEXT_RE.exec(trimmed);
+    if (nm) {
+      addLineRules(i + 2, parseRuleTokenList(nm[1]));
+      continue;
+    }
+    const lm = INLINE_IGNORE_LINE_RE.exec(trimmed);
+    if (lm) {
+      addLineRules(i + 1, parseRuleTokenList(lm[1]));
+    }
+  }
+  return { fileRules, lineRules };
+}
+
+function isInlineSuppressed(suppressions, ruleId, line = 1) {
+  if (!suppressions || ruleId === 'hidden-unicode') return false;
+  const id = String(ruleId || '').toLowerCase();
+  if (suppressions.fileRules.has('*') || suppressions.fileRules.has(id)) return true;
+  const onLine = suppressions.lineRules.get(line);
+  if (onLine && (onLine.has('*') || onLine.has(id))) return true;
+  return false;
+}
+
+function isMarkdownDocFile(relFile) {
+  return /\.(?:md|markdown|txt)$/i.test(String(relFile || ''));
+}
+
 export function scanSkillSecurity(files, dir) {
   const findings = [];
   for (const [relFile, buf] of files) {
     if (!isScannableText(relFile, buf)) continue;
     const text = buf.toString('utf8').replace(/^\uFEFF/, '');
     const lines = text.split(/\r?\n/);
+    const suppressions = parseInlineSuppressions(text);
+    const context = isMarkdownDocFile(relFile) ? 'docs' : 'script';
     const seenRules = new Set();
     for (let idx = 0; idx < lines.length; idx++) {
       const lineText = lines[idx];
@@ -364,14 +426,18 @@ export function scanSkillSecurity(files, dir) {
         const m = rule.re.exec(lineText);
         if (!m) continue;
         if (rule.skipMatchRe && rule.skipMatchRe.test(m[0])) continue;
+        const lineNum = idx + 1;
+        const suppressed = isInlineSuppressed(suppressions, rule.id, lineNum);
         seenRules.add(rule.id);
         findings.push({
           relFile,
           file: join(dir, relFile),
-          line: idx + 1,
+          line: lineNum,
           rule: rule.id,
           severity: rule.severity,
+          context,
           message: rule.message,
+          ...(suppressed ? { ignored: true, suppressedBy: 'inline' } : {}),
         });
       }
     }
@@ -997,6 +1063,20 @@ export function lintSkill({
     }
   }
 
+  // Apply inline suppression comments from SKILL.md and individual companion files
+  const skillSuppressions = parseInlineSuppressions(text);
+  const fileSuppressions = new Map();
+  for (const [rel, ftext] of textByRel) {
+    fileSuppressions.set(rel, parseInlineSuppressions(ftext));
+  }
+  for (const f of findings) {
+    const own = f.relFile === file ? skillSuppressions : fileSuppressions.get(f.relFile);
+    if (isInlineSuppressed(own, f.rule, f.line) || (f.relFile !== file && isInlineSuppressed(skillSuppressions, f.rule, 1))) {
+      f.ignored = true;
+      f.suppressedBy = 'inline';
+    }
+  }
+
   return findings;
 }
 
@@ -1021,11 +1101,16 @@ function loadSkill(dir, file, { enableSecurity = true, enableLint = true, maxLin
   const payloadChars = text.length;
   const { files, modes, escapedSymlinks, mtimeMs } = walkSkillFiles(dir);
   const hash = hashFiles(files);
+  const skillSuppressions = parseInlineSuppressions(text);
   const security = enableSecurity
     ? [
         ...scanEscapedSymlinks(escapedSymlinks),
         ...scanSkillSecurity(files, dir),
-        ...scanFrontmatterSecurity(frontmatter, dir, file),
+        ...scanFrontmatterSecurity(frontmatter, dir, file).map((f) =>
+          isInlineSuppressed(skillSuppressions, f.rule, f.line)
+            ? { ...f, ignored: true, suppressedBy: 'inline' }
+            : f,
+        ),
       ]
     : [];
   const lint = enableLint
@@ -1324,6 +1409,216 @@ function isRuleIgnored(skillName, ruleId, options = {}) {
   return false;
 }
 
+function normalizeFpPath(absPath, project = process.cwd()) {
+  const raw = String(absPath || '');
+  const resolved = raw.replace(/\\/g, '/');
+  const normHome = HOME.replace(/\\/g, '/').replace(/\/$/, '');
+  const normProject = String(project || '').replace(/\\/g, '/').replace(/\/$/, '');
+  if (normProject && (resolved === normProject || resolved.startsWith(`${normProject}/`))) {
+    return resolved === normProject ? '.' : resolved.slice(normProject.length + 1);
+  }
+  if (normHome && (resolved === normHome || resolved.startsWith(`${normHome}/`))) {
+    return `~${resolved.slice(normHome.length)}`;
+  }
+  return resolved;
+}
+
+export function findingFingerprint(kind, item, project = process.cwd()) {
+  if (kind === 'invalid') {
+    return `invalid|${item.name}|${normalizeFpPath(item.dir, project)}|${(item.problems || []).join(';')}`;
+  }
+  if (kind === 'broken') {
+    return `broken|${normalizeFpPath(item.path, project)}|${item.target || ''}`;
+  }
+  if (kind === 'missing') {
+    return `missing|${item.name}|${normalizeFpPath(item.dir, project)}|${item.ref || ''}`;
+  }
+  if (kind === 'drift') {
+    return `drift|${item.name}`;
+  }
+  if (kind === 'security' || kind === 'lint') {
+    return `${kind}|${item.rule}|${item.name}|${normalizeFpPath(item.file, project)}`;
+  }
+  return `${kind}|${JSON.stringify(item)}`;
+}
+
+export function collectBaselineEntries(result) {
+  const project = result.project || process.cwd();
+  const entries = new Set();
+  for (const s of (result.invalid || []).filter((x) => !x.ignored)) {
+    entries.add(findingFingerprint('invalid', s, project));
+  }
+  for (const b of (result.broken || []).filter((x) => !x.ignored)) {
+    entries.add(findingFingerprint('broken', b, project));
+  }
+  for (const m of (result.missing || []).filter((x) => !x.ignored)) {
+    entries.add(findingFingerprint('missing', m, project));
+  }
+  for (const d of (result.duplicates || []).filter((x) => x.status === 'drift' && !x.ignored)) {
+    entries.add(findingFingerprint('drift', d, project));
+  }
+  for (const f of (result.security || []).filter((x) => !x.ignored)) {
+    entries.add(findingFingerprint('security', f, project));
+  }
+  for (const f of (result.lint || []).filter((x) => !x.ignored)) {
+    entries.add(findingFingerprint('lint', f, project));
+  }
+  return [...entries].sort();
+}
+
+export function writeBaselineFile(result, baselinePath) {
+  const entries = collectBaselineEntries(result);
+  const payload = {
+    version: 1,
+    generatedAt: new Date().toISOString(),
+    entries,
+  };
+  writeFileSync(baselinePath, `${JSON.stringify(payload, null, 2)}\n`);
+  return { ok: true, path: baselinePath, count: entries.length, entries };
+}
+
+export function applyBaselineToResult(result, baselinePath) {
+  if (!existsSync(baselinePath)) {
+    return { ok: false, error: `baseline file not found: ${baselinePath} (run with --update-baseline to create it)` };
+  }
+  let raw;
+  try {
+    raw = JSON.parse(readFileSync(baselinePath, 'utf8'));
+  } catch (err) {
+    return { ok: false, error: `failed to parse baseline ${baselinePath}: ${err.message}` };
+  }
+  if (!raw || !Array.isArray(raw.entries)) {
+    return { ok: false, error: `invalid baseline file ${baselinePath}: expected { "entries": [...] }` };
+  }
+  const project = result.project || process.cwd();
+  const known = new Set(raw.entries);
+  let suppressed = 0;
+  const mark = (kind, arr) =>
+    arr.map((item) => {
+      if (item.ignored) return item;
+      const fp = findingFingerprint(kind, item, project);
+      if (known.has(fp)) {
+        suppressed++;
+        return { ...item, ignored: true, suppressedBy: 'baseline' };
+      }
+      return item;
+    });
+
+  const next = {
+    ...result,
+    invalid: mark('invalid', result.invalid || []),
+    broken: mark('broken', result.broken || []),
+    missing: mark('missing', result.missing || []),
+    security: mark('security', result.security || []),
+    lint: mark('lint', result.lint || []),
+    duplicates: (result.duplicates || []).map((d) => {
+      if (d.status !== 'drift' || d.ignored) return d;
+      if (known.has(findingFingerprint('drift', d, project))) {
+        suppressed++;
+        return { ...d, ignored: true, suppressedBy: 'baseline' };
+      }
+      return d;
+    }),
+    baseline: {
+      path: baselinePath,
+      active: true,
+      suppressed,
+      total: known.size,
+    },
+  };
+  return { ok: true, result: next };
+}
+
+export function buildLockfile(result) {
+  const entries = [];
+  const seen = new Set();
+  for (const root of result.scanned || []) {
+    if (!root.exists) continue;
+    for (const s of root.skills || []) {
+      const key = `${root.rel}::${s.name}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      entries.push({
+        name: s.name,
+        root: root.rel,
+        hash: s.hash,
+        linked: Boolean(s.linked),
+      });
+    }
+  }
+  entries.sort((a, b) => a.root.localeCompare(b.root) || a.name.localeCompare(b.name));
+  return {
+    version: 1,
+    generatedAt: new Date().toISOString(),
+    skills: entries,
+  };
+}
+
+export function verifyLockfile(result, lockPath, { strict = false } = {}) {
+  if (!existsSync(lockPath)) {
+    return { ok: false, error: `lockfile not found: ${lockPath} (run "skills-doctor lock" to create it)` };
+  }
+  let raw;
+  try {
+    raw = JSON.parse(readFileSync(lockPath, 'utf8'));
+  } catch (err) {
+    return { ok: false, error: `failed to parse lockfile ${lockPath}: ${err.message}` };
+  }
+  if (!raw || !Array.isArray(raw.skills)) {
+    return { ok: false, error: `invalid lockfile ${lockPath}: expected { "skills": [...] }` };
+  }
+  const current = new Map();
+  for (const entry of buildLockfile(result).skills) {
+    current.set(`${entry.root}::${entry.name}`, entry);
+  }
+  const locked = new Map();
+  for (const entry of raw.skills) {
+    if (!entry || !entry.root || !entry.name || !entry.hash) continue;
+    locked.set(`${entry.root}::${entry.name}`, entry);
+  }
+
+  const modified = [];
+  const missing = [];
+  const added = [];
+  let matched = 0;
+
+  for (const [key, expected] of locked) {
+    const actual = current.get(key);
+    if (!actual) {
+      missing.push({ name: expected.name, root: expected.root, expectedHash: expected.hash });
+    } else if (actual.hash !== expected.hash) {
+      modified.push({
+        name: expected.name,
+        root: expected.root,
+        expectedHash: expected.hash,
+        actualHash: actual.hash,
+      });
+    } else {
+      matched++;
+    }
+  }
+  for (const [key, actual] of current) {
+    if (!locked.has(key)) {
+      added.push({ name: actual.name, root: actual.root, actualHash: actual.hash });
+    }
+  }
+
+  const failed = modified.length > 0 || missing.length > 0 || (strict && added.length > 0);
+  const lines = [`verify: ${lockPath}`];
+  lines.push(`  matched: ${matched} | modified: ${modified.length} | missing: ${missing.length} | added: ${added.length}`);
+  for (const m of modified) {
+    lines.push(`  modified: ${m.root}/${m.name} (${m.expectedHash.slice(0, 8)} -> ${m.actualHash.slice(0, 8)})`);
+  }
+  for (const m of missing) {
+    lines.push(`  missing: ${m.root}/${m.name} (expected ${m.expectedHash.slice(0, 8)})`);
+  }
+  for (const a of added) {
+    lines.push(`  added: ${a.root}/${a.name} (${a.actualHash.slice(0, 8)})`);
+  }
+  lines.push(failed ? 'verify: failed (lockfile mismatch)' : 'verify: clean');
+  return { ok: true, clean: !failed, path: lockPath, matched, modified, missing, added, lines };
+}
+
 export function applyFixes({ invalid = [], broken = [], lint = [] } = {}) {
   const fixes = [];
   // 1. Rename mismatched skill directories if safe and target doesn't exist
@@ -1369,6 +1664,54 @@ export function applyFixes({ invalid = [], broken = [], lint = [] } = {}) {
     }
   }
 
+  // 4. Repair skill-relative Windows backslash paths in SKILL.md outside fences/comments
+  const fixedWinFiles = new Set();
+  const winFixRe = /((?:\[[^\]]*\]\(|`)(?:\.\\)?(?:scripts|references|reference|templates|resources|assets)\\[a-zA-Z0-9_.\-/\\]+)/gi;
+  for (const f of lint) {
+    if (f.ignored || f.rule !== 'windows-path' || !f.file || fixedWinFiles.has(f.file)) continue;
+    fixedWinFiles.add(f.file);
+    try {
+      const raw = readFileSync(f.file, 'utf8');
+      const eol = raw.includes('\r\n') ? '\r\n' : '\n';
+      const srcLines = raw.replace(/\r\n/g, '\n').split('\n');
+      let inFence = false;
+      let fenceMarker = '';
+      let inComment = false;
+      let changed = false;
+      const outLines = srcLines.map((line) => {
+        const fenceMatch = /^\s*(`{3,}|~{3,})/.exec(line);
+        if (fenceMatch) {
+          if (!inFence) {
+            inFence = true;
+            fenceMarker = fenceMatch[1][0];
+          } else if (fenceMatch[1][0] === fenceMarker) {
+            inFence = false;
+            fenceMarker = '';
+          }
+          return line;
+        }
+        if (inFence) return line;
+        if (inComment) {
+          if (line.includes('-->')) inComment = false;
+          return line;
+        }
+        if (line.includes('<!--') && !line.includes('-->')) {
+          inComment = true;
+          return line;
+        }
+        const replaced = line.replace(winFixRe, (match) => {
+          changed = true;
+          return match.replace(/\\/g, '/');
+        });
+        return replaced;
+      });
+      if (changed) {
+        writeFileSync(f.file, outLines.join(eol));
+        fixes.push({ type: 'windows_path', path: f.file, relFile: f.relFile, name: f.name });
+      }
+    } catch {}
+  }
+
   return fixes;
 }
 
@@ -1388,9 +1731,12 @@ export function audit(options = {}) {
   const scanned = roots.map((root) => scanRoot(root, project, { enableSecurity, enableLint, maxLines }));
   const present = scanned.filter((root) => root.exists);
   const ignored = new Set(options.ignore || []);
-  const duplicates = findDuplicates(present).map((d) =>
-    ignored.has(d.name) ? { ...d, ignored: true } : d,
-  );
+  const skillFilter = options.skills?.length ? new Set(options.skills) : null;
+  const ruleFilter = options.onlyRules?.length ? new Set(options.onlyRules) : null;
+  const inSkillScope = (name) => !skillFilter || skillFilter.has(name);
+  const duplicates = findDuplicates(present)
+    .filter((d) => inSkillScope(d.name) && !ruleFilter)
+    .map((d) => (ignored.has(d.name) ? { ...d, ignored: true } : d));
   const cmd = cmdCatalog(project, {
     includeUser: options.includeGlobal !== false,
     includeProject: options.includeProject !== false,
@@ -1401,78 +1747,96 @@ export function audit(options = {}) {
   const catalog = selectCatalog(options.harness, projectFirst, cmd);
   const harnesses = buildHarnessSummaries(projectFirst, cmd);
   const window = options.window || DEFAULT_WINDOW;
-  const invalid = present.flatMap((root) =>
-    root.skills
-      .filter((s) => s.problems.length)
-      .map((s) => ({
-        root: root.rel,
-        dir: s.dir,
-        path: s.path,
-        name: s.name,
-        problems: s.problems,
-        ignored: ignored.has(s.name),
-      })),
-  );
-  const broken = present.flatMap((root) => root.broken);
-  const missing = present.flatMap((root) =>
-    root.skills.flatMap((s) =>
-      s.missing.map((m) => ({
-        root: root.rel,
-        dir: s.dir,
-        path: s.path,
-        name: s.name,
-        ref: m.ref,
-        type: m.type,
-        ignored: ignored.has(s.name),
-      })),
-    ),
-  );
+  const invalid = ruleFilter
+    ? []
+    : present.flatMap((root) =>
+        root.skills
+          .filter((s) => s.problems.length && inSkillScope(s.name))
+          .map((s) => ({
+            root: root.rel,
+            dir: s.dir,
+            path: s.path,
+            name: s.name,
+            problems: s.problems,
+            ignored: ignored.has(s.name),
+          })),
+      );
+  const broken = skillFilter || ruleFilter ? [] : present.flatMap((root) => root.broken);
+  const missing = ruleFilter
+    ? []
+    : present.flatMap((root) =>
+        root.skills
+          .filter((s) => inSkillScope(s.name))
+          .flatMap((s) =>
+            s.missing.map((m) => ({
+              root: root.rel,
+              dir: s.dir,
+              path: s.path,
+              name: s.name,
+              ref: m.ref,
+              type: m.type,
+              ignored: ignored.has(s.name),
+            })),
+          ),
+      );
   const security = present.flatMap((root) =>
-    root.skills.flatMap((s) =>
-      (s.security || []).map((f) => ({
-        root: root.rel,
-        dir: s.dir,
-        name: s.name,
-        file: f.file,
-        relFile: f.relFile,
-        line: f.line,
-        rule: f.rule,
-        severity: f.severity,
-        message: f.message,
-        ignored: isRuleIgnored(s.name, f.rule, options),
-      })),
-    ),
+    root.skills
+      .filter((s) => inSkillScope(s.name))
+      .flatMap((s) =>
+        (s.security || [])
+          .filter((f) => !ruleFilter || ruleFilter.has(f.rule))
+          .map((f) => ({
+            root: root.rel,
+            dir: s.dir,
+            name: s.name,
+            file: f.file,
+            relFile: f.relFile,
+            line: f.line,
+            rule: f.rule,
+            severity: f.severity,
+            ...(f.context ? { context: f.context } : {}),
+            message: f.message,
+            ...(f.suppressedBy ? { suppressedBy: f.suppressedBy } : {}),
+            ignored: Boolean(f.suppressedBy) || isRuleIgnored(s.name, f.rule, options),
+          })),
+      ),
   );
   const lint = present.flatMap((root) =>
-    root.skills.flatMap((s) =>
-      (s.lint || []).map((f) => ({
-        root: root.rel,
-        dir: s.dir,
-        name: s.name,
-        file: f.file,
-        relFile: f.relFile,
-        line: f.line,
-        rule: f.rule,
-        severity: f.severity,
-        message: f.message,
-        ignored: isRuleIgnored(s.name, f.rule, options),
-      })),
-    ),
+    root.skills
+      .filter((s) => inSkillScope(s.name))
+      .flatMap((s) =>
+        (s.lint || [])
+          .filter((f) => !ruleFilter || ruleFilter.has(f.rule))
+          .map((f) => ({
+            root: root.rel,
+            dir: s.dir,
+            name: s.name,
+            file: f.file,
+            relFile: f.relFile,
+            line: f.line,
+            rule: f.rule,
+            severity: f.severity,
+            message: f.message,
+            ...(f.suppressedBy ? { suppressedBy: f.suppressedBy } : {}),
+            ignored: Boolean(f.suppressedBy) || isRuleIgnored(s.name, f.rule, options),
+          })),
+      ),
   );
   const overlapThreshold =
     typeof options.overlapThreshold === 'number' && !isNaN(options.overlapThreshold)
       ? options.overlapThreshold
       : DEFAULT_OVERLAP_THRESHOLD;
-  const triggerOverlaps = enableLint
-    ? detectTriggerOverlaps(
-        present.flatMap((root) =>
-          root.skills
-            .filter((s) => !ignored.has(s.name))
-            .map((s) => ({ name: s.name, description: s.description, dir: s.dir, root: root.rel, path: s.path })),
-        ),
-        { threshold: overlapThreshold },
-      )
-    : [];
+  const triggerOverlaps =
+    enableLint && (!ruleFilter || ruleFilter.has('trigger-overlap'))
+      ? detectTriggerOverlaps(
+          present.flatMap((root) =>
+            root.skills
+              .filter((s) => !ignored.has(s.name))
+              .map((s) => ({ name: s.name, description: s.description, dir: s.dir, root: root.rel, path: s.path })),
+          ),
+          { threshold: overlapThreshold },
+        ).filter((ov) => !skillFilter || skillFilter.has(ov.a) || skillFilter.has(ov.b))
+      : [];
   for (const ov of triggerOverlaps) {
     lint.push({
       root: ov.root,
@@ -1503,9 +1867,10 @@ export function audit(options = {}) {
       prefer: options.prefer,
       dryRun: options.dryRun,
       safe: options.safe,
+      mode: options.syncMode || 'symlink',
       project,
     });
-    if (syncs.some((s) => s.action === 'linked') && !options.dryRun) {
+    if (syncs.some((s) => s.action === 'linked' || s.action === 'copied') && !options.dryRun) {
       const rescanned = audit({ ...options, sync: false });
       return { ...rescanned, fixes, syncs };
     }
@@ -1541,12 +1906,13 @@ export function audit(options = {}) {
   };
 }
 
-export function applySync(duplicates, { prefer, dryRun = false, safe = false, project = process.cwd() } = {}) {
+export function applySync(duplicates, { prefer, dryRun = false, safe = false, mode = 'symlink', project = process.cwd() } = {}) {
   const syncs = [];
   const preferTarget = prefer ? safeRealpath(expand(prefer, project)) : null;
+  const copyMode = mode === 'copy';
 
   for (const dup of duplicates) {
-    if (dup.ignored || dup.status === 'linked') continue;
+    if (dup.ignored || (!copyMode && dup.status === 'linked')) continue;
     if (safe && dup.status === 'drift') {
       syncs.push({ action: 'skipped_drift', name: dup.name, copies: dup.copies.length });
       continue;
@@ -1576,7 +1942,7 @@ export function applySync(duplicates, { prefer, dryRun = false, safe = false, pr
     for (const copy of dup.copies) {
       if (copy.real === source.real) continue;
       if (dryRun) {
-        syncs.push({ action: 'would_link', name: dup.name, from: copy.dir, to: source.real });
+        syncs.push({ action: copyMode ? 'would_copy' : 'would_link', name: dup.name, from: copy.dir, to: source.real });
         continue;
       }
       const backupDir = `${copy.dir}.sync-bak-${process.pid}-${Date.now()}`;
@@ -1586,13 +1952,17 @@ export function applySync(duplicates, { prefer, dryRun = false, safe = false, pr
           syncs.push({ action: 'error', name: dup.name, from: copy.dir, to: source.real, error: 'source directory no longer exists' });
           continue;
         }
-        // Swap atomically via backup rename so a failed symlink does not delete the only copy.
+        // Swap atomically via backup rename so a failed symlink/copy does not delete the only copy.
         renameSync(copy.dir, backupDir);
         renamed = true;
-        const linkType = process.platform === 'win32' ? 'junction' : 'dir';
-        symlinkSync(source.real, copy.dir, linkType);
+        if (copyMode) {
+          cpSync(source.real, copy.dir, { recursive: true, dereference: true });
+        } else {
+          const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+          symlinkSync(source.real, copy.dir, linkType);
+        }
         rmSync(backupDir, { recursive: true, force: true });
-        syncs.push({ action: 'linked', name: dup.name, from: copy.dir, to: source.real });
+        syncs.push({ action: copyMode ? 'copied' : 'linked', name: dup.name, from: copy.dir, to: source.real });
       } catch (err) {
         if (renamed && !existsSync(copy.dir) && existsSync(backupDir)) {
           try {
@@ -1766,7 +2136,8 @@ export function inspectSkill(result, skillName) {
     if (c.missing.length) lines.push(`      missing: ${c.missing.map((m) => m.ref).join(', ')}`);
     if (c.security.length) {
       for (const f of c.security) {
-        lines.push(`      security [${f.severity}/${f.rule}]: ${f.relFile}:${f.line} ${f.message}`);
+        const ctx = f.context === 'docs' ? ' (docs)' : '';
+        lines.push(`      security [${f.severity}/${f.rule}]${ctx}: ${f.relFile}:${f.line} ${f.message}`);
       }
     }
     if (c.lint.length) {
@@ -1802,8 +2173,19 @@ export function checkSkillDir(targetPath, options = {}) {
 
   const applyIgnore = (s) => {
     const ignoredSkill = (options.ignore || []).includes(s.name);
-    const sec = (s.security || []).map((f) => ({ ...f, ignored: isRuleIgnored(s.name, f.rule, options) }));
-    const lnt = (s.lint || []).map((f) => ({ ...f, ignored: isRuleIgnored(s.name, f.rule, options) }));
+    const ruleFilter = options.onlyRules?.length ? new Set(options.onlyRules) : null;
+    const sec = (s.security || [])
+      .filter((f) => !ruleFilter || ruleFilter.has(f.rule))
+      .map((f) => ({
+        ...f,
+        ignored: Boolean(f.suppressedBy) || isRuleIgnored(s.name, f.rule, options),
+      }));
+    const lnt = (s.lint || [])
+      .filter((f) => !ruleFilter || ruleFilter.has(f.rule))
+      .map((f) => ({
+        ...f,
+        ignored: Boolean(f.suppressedBy) || isRuleIgnored(s.name, f.rule, options),
+      }));
     return { ignoredSkill, sec, lnt };
   };
 
@@ -1866,15 +2248,22 @@ export function checkSkillDir(targetPath, options = {}) {
     for (const f of fixes) {
       if (f.type === 'rename') lines.push(`    renamed directory ${f.from} -> ${f.name}`);
       if (f.type === 'chmod') lines.push(`    chmod +x ${f.relFile}`);
+      if (f.type === 'windows_path') lines.push(`    normalized windows paths in ${f.relFile}`);
     }
   }
 
   if (invalid.length) lines.push(`  invalid: ${invalid.join('; ')}`);
   for (const m of missing) lines.push(`  missing: "${m.ref}" (${m.type})`);
-  for (const f of securityErrors) lines.push(`  security [${f.severity}/${f.rule}]: ${f.relFile}:${f.line} ${f.message}`);
+  for (const f of securityErrors) {
+    const ctx = f.context === 'docs' ? ' (docs)' : '';
+    lines.push(`  security [${f.severity}/${f.rule}]${ctx}: ${f.relFile}:${f.line} ${f.message}`);
+  }
   for (const f of lintErrors) lines.push(`  lint [${f.rule}]: ${f.relFile}:${f.line} ${f.message}`);
   if (budget?.exceeded) lines.push(`  budget: ~${budget.tokens} meta tokens exceeds limit (${budget.limit})`);
-  for (const f of securityWarnings) lines.push(`  warning [security/${f.rule}]: ${f.relFile}:${f.line} ${f.message}`);
+  for (const f of securityWarnings) {
+    const ctx = f.context === 'docs' ? ' (docs)' : '';
+    lines.push(`  warning [security/${f.rule}]${ctx}: ${f.relFile}:${f.line} ${f.message}`);
+  }
   for (const f of lintWarnings) lines.push(`  warning [lint/${f.rule}]: ${f.relFile}:${f.line} ${f.message}`);
 
   lines.push(problemCount === 0 ? 'check: clean (0 problems)' : `check: ${problemCount} problem(s)`);
@@ -2153,6 +2542,46 @@ export function linkSkill(result, skillName, { to, prefer, dryRun = false, force
     from: targetDir,
     to: source.real,
     lines: [`linked ${source.name}: ${targetDir} -> ${source.real}`],
+  };
+}
+
+export function unlinkSkill(skillName, { from, dryRun = false, force = false, includeGlobal = true, project = process.cwd() } = {}) {
+  if (!from) return { ok: false, error: 'missing --from <harness|dir> target for unlink' };
+  const targetRoot = resolveTargetRoot(from, { includeGlobal, project });
+  const targetDir = join(targetRoot, skillName);
+  let st;
+  try {
+    st = lstatSync(targetDir);
+  } catch {
+    return { ok: false, error: `skill "${skillName}" not found at ${targetDir}` };
+  }
+  const isLink = st.isSymbolicLink();
+  if (!isLink && !force) {
+    return {
+      ok: false,
+      error: `${targetDir} is a real directory, not a symlink (pass --force to remove it)`,
+    };
+  }
+  if (dryRun) {
+    return {
+      ok: true,
+      action: isLink ? 'would_unlink' : 'would_remove',
+      name: skillName,
+      path: targetDir,
+      lines: [`would ${isLink ? 'unlink' : 'remove'} ${skillName}: ${targetDir}`],
+    };
+  }
+  try {
+    rmSync(targetDir, { recursive: !isLink, force: true });
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+  return {
+    ok: true,
+    action: isLink ? 'unlinked' : 'removed',
+    name: skillName,
+    path: targetDir,
+    lines: [`${isLink ? 'unlinked' : 'removed'} ${skillName}: ${targetDir}`],
   };
 }
 
@@ -2489,8 +2918,14 @@ export function formatGitHubSummary(result, problemCount, warningCount) {
   for (const s of invalid) items.push(`- **invalid** \`${s.name}\` (${toRepoRelPath(s.dir, project)}): ${s.problems.join('; ')}`);
   for (const b of result.broken) items.push(`- **broken** \`${toRepoRelPath(b.path, project)}\` -> \`${b.target}\``);
   for (const m of missing) items.push(`- **missing** \`${m.name}\` (${toRepoRelPath(m.dir, project)}): \`${m.ref}\``);
-  for (const f of securityErrors) items.push(`- **security [${f.rule}]** \`${toRepoRelPath(f.file, project)}:${f.line}\`: ${f.message}`);
-  for (const f of securityWarnings) items.push(`- **warning [${f.rule}]** \`${toRepoRelPath(f.file, project)}:${f.line}\`: ${f.message}`);
+  for (const f of securityErrors) {
+    const ctx = f.context === 'docs' ? ' (docs)' : '';
+    items.push(`- **security [${f.rule}]${ctx}** \`${toRepoRelPath(f.file, project)}:${f.line}\`: ${f.message}`);
+  }
+  for (const f of securityWarnings) {
+    const ctx = f.context === 'docs' ? ' (docs)' : '';
+    items.push(`- **warning [${f.rule}]${ctx}** \`${toRepoRelPath(f.file, project)}:${f.line}\`: ${f.message}`);
+  }
   for (const f of lintErrors) items.push(`- **lint [${f.rule}]** \`${toRepoRelPath(f.file, project)}:${f.line}\`: ${f.message}`);
   for (const f of lintWarnings) items.push(`- **lint warning [${f.rule}]** \`${toRepoRelPath(f.file, project)}:${f.line}\`: ${f.message}`);
   for (const d of drift) items.push(`- **drift** \`${d.name}\` (${d.copies.length} copies diverged)`);
@@ -2698,6 +3133,7 @@ function report(result) {
       if (f.type === 'rename') lines.push(`  renamed directory ${f.from} -> ${f.name}`);
       if (f.type === 'remove_broken') lines.push(`  removed broken symlink ${f.path}`);
       if (f.type === 'chmod') lines.push(`  chmod +x ${f.path}`);
+      if (f.type === 'windows_path') lines.push(`  normalized windows paths in ${f.path}`);
     }
   }
 
@@ -2708,6 +3144,7 @@ function report(result) {
     for (const s of result.syncs) {
       if (s.action === 'error') lines.push(`  error ${s.name}: ${s.from} -> ${s.to} (${s.error})`);
       else if (s.action === 'skipped_drift') lines.push(`  skipped ${s.name}: ${s.copies} drifted copies (pass without --safe to overwrite)`);
+      else if (s.action === 'copied' || s.action === 'would_copy') lines.push(`  ${s.action === 'copied' ? 'copied' : 'would copy'} ${s.name}: ${s.to} -> ${s.from}`);
       else lines.push(`  ${s.name}: ${s.from} -> ${s.to}`);
     }
   }
@@ -2731,7 +3168,8 @@ function report(result) {
   if (securityErrors.length) {
     issues.push(`security: ${securityErrors.length} security risk(s) detected`);
     for (const f of securityErrors) {
-      issues.push(`    ${f.file}:${f.line} [${f.rule}]: ${f.message}`);
+      const ctx = f.context === 'docs' ? ' (docs)' : '';
+      issues.push(`    ${f.file}:${f.line} [${f.rule}]${ctx}: ${f.message}`);
     }
   }
   if (lintErrors.length) {
@@ -2776,7 +3214,8 @@ function report(result) {
       lines.push(`  by rule: ${summarizeByRule(securityWarnings)}`);
     }
     for (const f of securityWarnings) {
-      lines.push(`  ${f.file}:${f.line} [${f.rule}]: ${f.message}`);
+      const ctx = f.context === 'docs' ? ' (docs)' : '';
+      lines.push(`  ${f.file}:${f.line} [${f.rule}]${ctx}: ${f.message}`);
     }
   }
 
@@ -2795,6 +3234,17 @@ function report(result) {
     }
   }
 
+  const inlineSuppressed =
+    (result.security || []).filter((f) => f.suppressedBy === 'inline').length +
+    (result.lint || []).filter((f) => f.suppressedBy === 'inline').length;
+  if (result.baseline?.active) {
+    lines.push('');
+    lines.push(`baseline: ${result.baseline.suppressed} finding(s) suppressed (${result.baseline.path})`);
+  }
+  if (inlineSuppressed) {
+    lines.push(`inline suppressed: ${inlineSuppressed} finding(s) via skills-doctor-ignore comment`);
+  }
+
   lines.push('');
   lines.push(`info: ${identical.length} skill(s) identical across roots, ${linked.length} reached through a symlink`);
   if (linked.length) lines.push(`  linked: ${linked.map((d) => d.name).join(', ')}`);
@@ -2807,7 +3257,7 @@ function report(result) {
 function help() {
   return [
     'usage: skills-doctor [options]',
-    '       skills-doctor check [path] [options]',
+    '       skills-doctor check [path...] [options]',
     '       skills-doctor inspect <skill> [options]',
     '       skills-doctor diff <skill> [options]',
     '       skills-doctor search [query] [options]',
@@ -2816,18 +3266,23 @@ function help() {
     '       skills-doctor overlaps [options]',
     '       skills-doctor rules [options]',
     '       skills-doctor link <skill> --to <harness|dir> [options]',
+    '       skills-doctor unlink <skill> --from <harness|dir> [options]',
+    '       skills-doctor lock [--out <file>] [options]',
+    '       skills-doctor verify [--lock <file>] [options]',
     '       skills-doctor init [name] [options]',
     '',
     'Health check, linter, and token auditor for agent skills across every harness root.',
     '',
     'Options:',
-    '  --fix                   repair safe issues (rename folders, remove broken links, chmod +x scripts)',
-    '  --sync                  replace duplicate/stale skill copies with symlinks to newest or --prefer root',
-    '  --safe                  with --sync, only link identical copies (skip drifted copies)',
+    '  --fix                   repair safe issues (rename folders, remove broken links, chmod +x, windows paths)',
+    '  --sync                  replace duplicate/stale skill copies with symlinks (or copies with --mode copy)',
+    '  --mode <symlink|copy>   sync strategy for --sync (default: symlink)',
+    '  --safe                  with --sync, only sync identical copies (skip drifted copies)',
     '  --prefer <root>         preferred source root for --sync or link (e.g. ~/.agents/skills or agents)',
     '  --to <harness|dir>      target harness or directory for link subcommand',
-    '  --force                 overwrite existing target in link or init',
-    '  --dry-run               preview --sync or link changes without modifying files',
+    '  --from <harness|dir>    target harness or directory for unlink subcommand',
+    '  --force                 overwrite existing target in link/init, or remove real dir in unlink',
+    '  --dry-run               preview --sync, link, or unlink changes without modifying files',
     '  --harness <name>        audit catalog/budget for a specific harness (e.g. claude-code, cursor, all)',
     '  --budget <n>            fail with exit code 1 if metadata exceeds token limit',
     '  --window <n>            context window size for percentage display (default: 200000)',
@@ -2835,16 +3290,22 @@ function help() {
     '  --by <metric>           metric to sort top skills by: catalog (default) or payload',
     '  --max-lines <n>         line limit before bloat lint warning (default: 500)',
     '  --overlap-threshold <n> description overlap threshold 0-1 (default: 0.5)',
-    '  --strict                fail with exit code 1 on quality lint warnings (bloat, orphan, non-executable)',
+    '  --strict                fail with exit code 1 on quality lint warnings (or added skills in verify)',
     '  --no-lint               skip quality lint checks',
     '  --security              fail on security warnings (e.g. curl | sh) in addition to high-severity risks',
     '  --no-security           skip security scan of skill files and scripts',
-    '  --format <fmt>          output format: text (default), json, github, or sarif',
+    '  --format <fmt>          output format: text (default), json, md, github, or sarif',
     '  --json                  machine-readable output (alias for --format json)',
+    '  --baseline [file]       ignore findings recorded in baseline JSON (default: .skills-doctor.baseline.json)',
+    '  --update-baseline       write current findings to baseline JSON and exit 0',
+    '  --out <file>            output path for lock subcommand (default: .skills-doctor.lock.json)',
+    '  --lock <file>           lockfile path for verify subcommand (default: .skills-doctor.lock.json)',
     '  --project <dir>         directory to resolve project roots against (default: cwd)',
     '  --no-global             skip user-level global roots',
     '  --no-project            skip project-level roots',
     '  --root <dir>            extra root to scan (repeatable)',
+    '  --skill <name>          only report/sync specific skill(s) (repeatable)',
+    '  --rule <rule>           only report specific security or lint rule(s) (repeatable)',
     '  --ignore <name>         ignore all issues for a skill (repeatable)',
     '  --ignore-rule <rule>    ignore a specific security or lint rule globally (repeatable)',
     '  --config                with init, generate a starter .skills-doctor.json file',
@@ -2853,6 +3314,7 @@ function help() {
     '',
     'Config:',
     '  Reads optional .skills-doctor.json from the project directory (CLI flags override).',
+    '  Inline comments supported: skills-doctor-ignore, skills-doctor-ignore-next-line, skills-doctor-ignore-file.',
     '',
     'exit: 0 clean, 1 problems found, 2 usage error',
   ].join('\n');
@@ -2973,16 +3435,22 @@ export function loadConfig(project) {
     cfg.safe = raw.safe;
   }
   if (raw.format !== undefined) {
-    if (raw.format !== 'text' && raw.format !== 'json' && raw.format !== 'github' && raw.format !== 'sarif') {
-      return { error: 'invalid .skills-doctor.json: "format" must be "text", "json", "github", or "sarif"' };
+    if (!['text', 'json', 'md', 'markdown', 'github', 'sarif'].includes(raw.format)) {
+      return { error: 'invalid .skills-doctor.json: "format" must be "text", "json", "md", "github", or "sarif"' };
     }
-    cfg.format = raw.format;
+    cfg.format = raw.format === 'markdown' ? 'md' : raw.format;
+  }
+  if (raw.baseline !== undefined) {
+    if (typeof raw.baseline !== 'string' && typeof raw.baseline !== 'boolean') {
+      return { error: 'invalid .skills-doctor.json: "baseline" must be a boolean or file path string' };
+    }
+    cfg.baseline = raw.baseline;
   }
   return cfg;
 }
 
 function parseArgs(argv) {
-  const options = { extraRoots: [], ignore: [], ignoreRules: [] };
+  const options = { extraRoots: [], ignore: [], ignoreRules: [], onlyRules: [], skills: [], targetPaths: [] };
   const nextVal = (i, flag) => {
     const val = argv[i + 1];
     if (val === undefined || val === '' || val.startsWith('-')) {
@@ -3002,7 +3470,7 @@ function parseArgs(argv) {
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if ((arg === 'diff' || arg === 'inspect' || arg === 'link') && !options.command) {
+    if ((arg === 'diff' || arg === 'inspect' || arg === 'link' || arg === 'unlink') && !options.command) {
       const target = argv[++i];
       if (!target || target.startsWith('-')) return { error: `missing skill name for ${arg}` };
       options.command = arg;
@@ -3010,13 +3478,11 @@ function parseArgs(argv) {
     }
     else if (arg === 'check' && !options.command) {
       options.command = 'check';
-      const next = argv[i + 1];
-      if (next && !next.startsWith('-')) {
-        options.targetPath = next;
-        i++;
-      } else {
-        options.targetPath = '.';
+      while (argv[i + 1] && !argv[i + 1].startsWith('-')) {
+        options.targetPaths.push(argv[++i]);
       }
+      if (!options.targetPaths.length) options.targetPaths.push('.');
+      options.targetPath = options.targetPaths[0];
     }
     else if ((arg === 'search' || arg === 'list') && !options.command) {
       options.command = 'search';
@@ -3028,14 +3494,8 @@ function parseArgs(argv) {
         options.query = '';
       }
     }
-    else if (arg === 'matrix' && !options.command) {
-      options.command = 'matrix';
-    }
-    else if (arg === 'overlaps' && !options.command) {
-      options.command = 'overlaps';
-    }
-    else if (arg === 'rules' && !options.command) {
-      options.command = 'rules';
+    else if ((arg === 'matrix' || arg === 'overlaps' || arg === 'rules' || arg === 'lock' || arg === 'verify') && !options.command) {
+      options.command = arg;
     }
     else if (arg === 'init' && !options.command) {
       options.command = 'init';
@@ -3053,13 +3513,44 @@ function parseArgs(argv) {
     else if (arg === '--safe') options.safe = true;
     else if (arg === '--force') options.force = true;
     else if (arg === '--config') options.initConfig = true;
+    else if (arg === '--update-baseline') options.updateBaseline = true;
+    else if (arg === '--baseline') {
+      const next = argv[i + 1];
+      if (next && !next.startsWith('-')) {
+        options.baseline = next;
+        i++;
+      } else {
+        options.baseline = true;
+      }
+    }
+    else if (arg === '--out') {
+      const res = nextVal(i, '--out');
+      if (res.error) return res;
+      options.outPath = res.val;
+      i++;
+    }
+    else if (arg === '--lock') {
+      const res = nextVal(i, '--lock');
+      if (res.error) return res;
+      options.lockPath = res.val;
+      i++;
+    }
+    else if (arg === '--mode') {
+      const res = nextVal(i, '--mode');
+      if (res.error) return res;
+      if (res.val !== 'symlink' && res.val !== 'copy') {
+        return { error: `invalid --mode value: ${res.val} (expected "symlink" or "copy")` };
+      }
+      options.syncMode = res.val;
+      i++;
+    }
     else if (arg === '--format') {
       const res = nextVal(i, '--format');
       if (res.error) return res;
-      if (res.val !== 'text' && res.val !== 'json' && res.val !== 'github' && res.val !== 'sarif') {
-        return { error: `invalid --format value: ${res.val} (expected "text", "json", "github", or "sarif")` };
+      if (!['text', 'json', 'md', 'markdown', 'github', 'sarif'].includes(res.val)) {
+        return { error: `invalid --format value: ${res.val} (expected "text", "json", "md", "github", or "sarif")` };
       }
-      options.format = res.val;
+      options.format = res.val === 'markdown' ? 'md' : res.val;
       i++;
     }
     else if (arg === '--fix') options.fix = true;
@@ -3075,6 +3566,12 @@ function parseArgs(argv) {
       const res = nextVal(i, '--to');
       if (res.error) return res;
       options.to = res.val;
+      i++;
+    }
+    else if (arg === '--from') {
+      const res = nextVal(i, '--from');
+      if (res.error) return res;
+      options.from = res.val;
       i++;
     }
     else if (arg === '--harness') {
@@ -3143,6 +3640,18 @@ function parseArgs(argv) {
       options.extraRoots.push(res.val);
       i++;
     }
+    else if (arg === '--skill') {
+      const res = nextVal(i, '--skill');
+      if (res.error) return res;
+      options.skills.push(res.val);
+      i++;
+    }
+    else if (arg === '--rule') {
+      const res = nextVal(i, '--rule');
+      if (res.error) return res;
+      options.onlyRules.push(res.val);
+      i++;
+    }
     else if (arg === '--ignore') {
       const res = nextVal(i, '--ignore');
       if (res.error) return res;
@@ -3165,6 +3674,9 @@ function parseArgs(argv) {
   if (options.command === 'link' && !options.to) {
     return { error: 'missing --to <harness|dir> for link' };
   }
+  if (options.command === 'unlink' && !options.from) {
+    return { error: 'missing --from <harness|dir> for unlink' };
+  }
   return options;
 }
 
@@ -3174,6 +3686,8 @@ function mergeOptions(config, cli) {
     ...cli,
     ignore: [...new Set([...(config.ignore || []), ...cli.ignore])],
     ignoreRules: [...new Set(cli.ignoreRules || [])],
+    onlyRules: [...new Set(cli.onlyRules || [])],
+    skills: [...new Set(cli.skills || [])],
     skillIgnoreRules: config.skillIgnoreRules || {},
     extraRoots: [...new Set([...(config.roots || []), ...cli.extraRoots])],
     budget: cli.budget ?? config.budget,
@@ -3183,6 +3697,7 @@ function mergeOptions(config, cli) {
     overlapThreshold: cli.overlapThreshold ?? config.overlapThreshold,
     by: cli.by ?? config.by,
     harness: cli.harness ?? config.harness,
+    baseline: cli.baseline !== undefined ? cli.baseline : config.baseline,
     security: cli.security !== undefined ? cli.security : config.security,
     lint: cli.lint !== undefined ? cli.lint : config.lint,
     strict: cli.strict !== undefined ? cli.strict : config.strict,
@@ -3261,13 +3776,64 @@ function main(argv) {
   }
 
   if (options.command === 'check') {
-    const out = checkSkillDir(options.targetPath || '.', options);
-    if (options.json) console.log(JSON.stringify(out, null, 2));
-    else console.log(out.lines.join('\n'));
-    return out.found && out.problemCount === 0 ? 0 : 1;
+    const paths = options.targetPaths?.length ? options.targetPaths : [options.targetPath || '.'];
+    if (paths.length === 1) {
+      const out = checkSkillDir(paths[0], options);
+      if (options.json) console.log(JSON.stringify(out, null, 2));
+      else console.log(out.lines.join('\n'));
+      return out.found && out.problemCount === 0 ? 0 : 1;
+    }
+    const results = paths.map((p) => checkSkillDir(p, options));
+    const totalProblems = results.reduce((sum, r) => sum + (r.found ? r.problemCount : 1), 0);
+    const allFound = results.every((r) => r.found);
+    if (options.json) {
+      console.log(JSON.stringify({ count: results.length, problemCount: totalProblems, results }, null, 2));
+    } else {
+      console.log(results.map((r) => r.lines.join('\n')).join('\n\n'));
+      console.log(`\ncheck summary: ${results.length} path(s), ${totalProblems} problem(s)`);
+    }
+    return allFound && totalProblems === 0 ? 0 : 1;
   }
 
-  const result = audit(options);
+  if (options.command === 'unlink') {
+    const out = unlinkSkill(options.targetSkill, {
+      from: options.from,
+      dryRun: Boolean(options.dryRun),
+      force: Boolean(options.force),
+      includeGlobal: options.includeGlobal,
+      project: options.project || process.cwd(),
+    });
+    if (options.json) console.log(JSON.stringify(out, null, 2));
+    else console.log(out.ok ? out.lines.join('\n') : out.error);
+    return out.ok ? 0 : 1;
+  }
+
+  let result = audit(options);
+  const projectDir = options.project || process.cwd();
+
+  if (options.command === 'lock') {
+    const lockPath = expand(options.outPath || '.skills-doctor.lock.json', projectDir);
+    const lockData = buildLockfile(result);
+    writeFileSync(lockPath, `${JSON.stringify(lockData, null, 2)}\n`);
+    const out = {
+      ok: true,
+      path: lockPath,
+      count: lockData.skills.length,
+      lines: [`wrote lockfile: ${lockPath} (${lockData.skills.length} skill(s))`],
+    };
+    if (options.json) console.log(JSON.stringify(out, null, 2));
+    else console.log(out.lines.join('\n'));
+    return 0;
+  }
+
+  if (options.command === 'verify') {
+    const lockPath = expand(options.lockPath || '.skills-doctor.lock.json', projectDir);
+    const out = verifyLockfile(result, lockPath, { strict: Boolean(options.strict) });
+    if (options.json) console.log(JSON.stringify(out, null, 2));
+    else console.log(out.ok ? out.lines.join('\n') : out.error);
+    return out.ok && out.clean ? 0 : 1;
+  }
+
   if (options.command === 'diff' || options.command === 'inspect') {
     const out =
       options.command === 'diff'
@@ -3306,21 +3872,64 @@ function main(argv) {
       dryRun: Boolean(options.dryRun),
       force: Boolean(options.force),
       includeGlobal: options.includeGlobal,
-      project: options.project || process.cwd(),
+      project: projectDir,
     });
     if (options.json) console.log(JSON.stringify(out, null, 2));
     else console.log(out.ok ? out.lines.join('\n') : out.error);
     return out.ok ? 0 : 1;
   }
 
+  if (options.updateBaseline) {
+    const baselinePath = expand(
+      typeof options.baseline === 'string' ? options.baseline : '.skills-doctor.baseline.json',
+      projectDir,
+    );
+    const saved = writeBaselineFile(result, baselinePath);
+    if (options.json) console.log(JSON.stringify({ ok: true, path: saved.path, count: saved.count }, null, 2));
+    else console.log(`updated baseline: ${saved.path} (${saved.count} finding(s))`);
+    return 0;
+  }
+
+  if (options.baseline) {
+    const baselinePath = expand(
+      typeof options.baseline === 'string' ? options.baseline : '.skills-doctor.baseline.json',
+      projectDir,
+    );
+    const applied = applyBaselineToResult(result, baselinePath);
+    if (!applied.ok) {
+      console.error(applied.error);
+      return 2;
+    }
+    result = applied.result;
+  }
+
   const { count, securityWarnings, lintWarnings, score, grade } = summarizeIssues(result);
   const warningCount = securityWarnings.length;
   const lintWarningCount = lintWarnings.length;
+  const inlineSuppressedCount =
+    (result.security || []).filter((f) => f.suppressedBy === 'inline').length +
+    (result.lint || []).filter((f) => f.suppressedBy === 'inline').length;
 
   if (options.format === 'json') {
-    console.log(JSON.stringify({ ...result, problemCount: count, warningCount, lintWarningCount, score, grade }, null, 2));
+    console.log(
+      JSON.stringify(
+        {
+          ...result,
+          problemCount: count,
+          warningCount,
+          lintWarningCount,
+          inlineSuppressedCount,
+          score,
+          grade,
+        },
+        null,
+        2,
+      ),
+    );
   } else if (options.format === 'sarif') {
     console.log(JSON.stringify(formatSarif(result), null, 2));
+  } else if (options.format === 'md') {
+    console.log(formatGitHubSummary(result, count, warningCount));
   } else if (options.format === 'github') {
     console.log(report(result).text);
     const annotations = formatGitHubAnnotations(result);

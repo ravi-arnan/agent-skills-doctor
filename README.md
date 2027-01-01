@@ -83,36 +83,48 @@ skills-doctor
 npx agent-skills-doctor --harness claude-code --top 10 --budget 4000
 ```
 
-**2. Deduplicate and link skills safely across harnesses via symlinks**
+**2. Deduplicate, link, or unlink skills safely across harnesses**
 
-Preview changes safely first, then deduplicate identical copies (`--safe` skips drifted copies) or link a skill to another harness:
+Preview changes safely first, deduplicate identical copies (`--safe` skips drifted copies, `--mode copy` avoids symlinks), link a skill to another harness, or unlink it:
 
 ```bash
 npx agent-skills-doctor --sync --safe --dry-run
-npx agent-skills-doctor --sync --prefer ~/.agents/skills
+npx agent-skills-doctor --sync --prefer ~/.agents/skills --skill frontend-audit
+npx agent-skills-doctor --sync --mode copy --skill frontend-audit
 npx agent-skills-doctor link frontend-audit --to cursor
+npx agent-skills-doctor unlink frontend-audit --from cursor
 ```
 
-**3. Inspect, check, search, or view a cross-harness matrix**
+**3. Inspect, check, search, lock, or view a cross-harness matrix**
 
 ```bash
-npx agent-skills-doctor check ./skills/my-skill
+npx agent-skills-doctor check ./skills/my-skill ./skills/other-skill
 npx agent-skills-doctor inspect frontend-audit
 npx agent-skills-doctor diff frontend-audit
 npx agent-skills-doctor search cloudflare
 npx agent-skills-doctor matrix
 npx agent-skills-doctor overlaps
 npx agent-skills-doctor rules
+npx agent-skills-doctor lock
+npx agent-skills-doctor verify
 ```
 
-**4. Scaffold a skill and auto-repair safe issues**
+**4. Adopt in CI with baseline ratchet mode and rule filtering**
+
+```bash
+npx agent-skills-doctor --strict --update-baseline
+npx agent-skills-doctor --strict --baseline
+npx agent-skills-doctor --rule pipe-to-shell --format md
+```
+
+**5. Scaffold a skill and auto-repair safe issues**
 
 ```bash
 npx agent-skills-doctor init my-new-skill
 npx agent-skills-doctor --fix
 ```
 
-**5. Run strict security audit across installed skills**
+**6. Run strict security audit across installed skills**
 
 ```bash
 npx agent-skills-doctor --security
@@ -171,7 +183,7 @@ npx agent-skills-doctor --security
 
 ```text
 usage: skills-doctor [options]
-       skills-doctor check [path] [options]
+       skills-doctor check [path...] [options]
        skills-doctor inspect <skill> [options]
        skills-doctor diff <skill> [options]
        skills-doctor search [query] [options]
@@ -180,18 +192,23 @@ usage: skills-doctor [options]
        skills-doctor overlaps [options]
        skills-doctor rules [options]
        skills-doctor link <skill> --to <harness|dir> [options]
+       skills-doctor unlink <skill> --from <harness|dir> [options]
+       skills-doctor lock [--out <file>] [options]
+       skills-doctor verify [--lock <file>] [options]
        skills-doctor init [name] [options]
 
 Health check, linter, and token auditor for agent skills across every harness root.
 
 Options:
-  --fix                   repair safe issues (rename folders, remove broken links, chmod +x scripts)
-  --sync                  replace duplicate/stale skill copies with symlinks to newest or --prefer root
-  --safe                  with --sync, only link identical copies (skip drifted copies)
+  --fix                   repair safe issues (rename folders, remove broken links, chmod +x, windows paths)
+  --sync                  replace duplicate/stale skill copies with symlinks (or copies with --mode copy)
+  --mode <symlink|copy>   sync strategy for --sync (default: symlink)
+  --safe                  with --sync, only sync identical copies (skip drifted copies)
   --prefer <root>         preferred source root for --sync or link (e.g. ~/.agents/skills or agents)
   --to <harness|dir>      target harness or directory for link subcommand
-  --force                 overwrite existing target in link or init
-  --dry-run               preview --sync or link changes without modifying files
+  --from <harness|dir>    target harness or directory for unlink subcommand
+  --force                 overwrite existing target in link/init, or remove real dir in unlink
+  --dry-run               preview --sync, link, or unlink changes without modifying files
   --harness <name>        audit catalog/budget for a specific harness (e.g. claude-code, cursor, all)
   --budget <n>            fail with exit code 1 if metadata exceeds token limit
   --window <n>            context window size for percentage display (default: 200000)
@@ -199,16 +216,22 @@ Options:
   --by <metric>           metric to sort top skills by: catalog (default) or payload
   --max-lines <n>         line limit before bloat lint warning (default: 500)
   --overlap-threshold <n> description overlap threshold 0-1 (default: 0.5)
-  --strict                fail with exit code 1 on quality lint warnings (bloat, orphan, non-executable)
+  --strict                fail with exit code 1 on quality lint warnings (or added skills in verify)
   --no-lint               skip quality lint checks
   --security              fail on security warnings (e.g. curl | sh) in addition to high-severity risks
   --no-security           skip security scan of skill files and scripts
-  --format <fmt>          output format: text (default), json, github, or sarif
+  --format <fmt>          output format: text (default), json, md, github, or sarif
   --json                  machine-readable output (alias for --format json)
+  --baseline [file]       ignore findings recorded in baseline JSON (default: .skills-doctor.baseline.json)
+  --update-baseline       write current findings to baseline JSON and exit 0
+  --out <file>            output path for lock subcommand (default: .skills-doctor.lock.json)
+  --lock <file>           lockfile path for verify subcommand (default: .skills-doctor.lock.json)
   --project <dir>         directory to resolve project roots against (default: cwd)
   --no-global             skip user-level global roots
   --no-project            skip project-level roots
   --root <dir>            extra root to scan (repeatable)
+  --skill <name>          only report/sync specific skill(s) (repeatable)
+  --rule <rule>           only report specific security or lint rule(s) (repeatable)
   --ignore <name>         ignore all issues for a skill (repeatable)
   --ignore-rule <rule>    ignore a specific security or lint rule globally (repeatable)
   --config                with init, generate a starter .skills-doctor.json file
